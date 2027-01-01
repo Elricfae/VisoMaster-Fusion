@@ -203,12 +203,13 @@ class ThumbnailWorker:
         self._card_queue: deque[_CardThumbnailJob] = deque()
         self._card_keys: set[tuple[str, int, int]] = set()
 
-        # Generation-stamped cancellable timeline strip batch state.
+        # Per-lane generation-stamped cancellable timeline strip batch state.
         self._timeline_cond = threading.Condition()
-        self._timeline_generation = 0
-        self._pending_timeline_batch: (
-            tuple[int, ProjectRepository, tuple[TimelineThumbnailRequest, ...]] | None
-        ) = None
+        self._lane_generations: dict[str, int] = {}
+        self._pending_lane_batches: OrderedDict[
+            str,
+            tuple[int, ProjectRepository, tuple[TimelineThumbnailRequest, ...]],
+        ] = OrderedDict()
 
         self._card_thread = threading.Thread(
             target=self._run_card_loop, name="VisoMasterCardThumbWorker", daemon=True
@@ -236,10 +237,8 @@ class ThumbnailWorker:
         with self._card_cond:
             card_pending = len(self._card_queue)
         with self._timeline_cond:
-            strip_pending = (
-                len(self._pending_timeline_batch[2])
-                if self._pending_timeline_batch is not None
-                else 0
+            strip_pending = sum(
+                len(batch[2]) for batch in self._pending_lane_batches.values()
             )
         return card_pending + strip_pending
 
@@ -275,29 +274,39 @@ class ThumbnailWorker:
         self,
         project_repo: ProjectRepository,
         requests: Sequence[TimelineThumbnailRequest],
+        lane_id: str = "editor",
     ) -> int:
-        """Supersede any active timeline strip pass with a fresh visible-tile batch."""
+        """Supersede any active strip pass for ``lane_id`` without cancelling other lanes."""
         with self._timeline_cond:
+            generation = self._lane_generations.get(lane_id, 0)
             if self._stop_requested:
-                return self._timeline_generation
-            self._timeline_generation += 1
-            generation = self._timeline_generation
+                return generation
+            generation += 1
+            self._lane_generations[lane_id] = generation
             if requests:
-                self._pending_timeline_batch = (
+                self._pending_lane_batches[lane_id] = (
                     generation,
                     project_repo,
                     tuple(requests),
                 )
+                self._pending_lane_batches.move_to_end(lane_id)
                 self._timeline_cond.notify()
             else:
-                self._pending_timeline_batch = None
+                self._pending_lane_batches.pop(lane_id, None)
             return generation
 
-    def clear_timeline_pending(self) -> None:
-        """Cancel any active or queued timeline strip extraction immediately."""
+    def clear_timeline_pending(self, lane_id: str | None = None) -> None:
+        """Cancel active/queued strip extraction for one ``lane_id`` or all lanes."""
         with self._timeline_cond:
-            self._timeline_generation += 1
-            self._pending_timeline_batch = None
+            if lane_id is None:
+                for key in list(self._lane_generations.keys()):
+                    self._lane_generations[key] += 1
+                self._pending_lane_batches.clear()
+            else:
+                self._lane_generations[lane_id] = (
+                    self._lane_generations.get(lane_id, 0) + 1
+                )
+                self._pending_lane_batches.pop(lane_id, None)
 
     def clear_pending(self) -> None:
         """Cancel all queued card cover and timeline strip jobs."""
@@ -314,8 +323,9 @@ class ThumbnailWorker:
             self._card_keys.clear()
             self._card_cond.notify_all()
         with self._timeline_cond:
-            self._timeline_generation += 1
-            self._pending_timeline_batch = None
+            for key in list(self._lane_generations.keys()):
+                self._lane_generations[key] += 1
+            self._pending_lane_batches.clear()
             self._timeline_cond.notify_all()
 
         if self._card_thread.is_alive():
@@ -327,8 +337,12 @@ class ThumbnailWorker:
             self._card_pool.close_all()
             self._timeline_pool.close_all()
 
-    def _is_timeline_generation_current(self, generation: int) -> bool:
-        return not self._stop_requested and self._timeline_generation == generation
+    def _is_lane_generation_current(self, lane_id: str, generation: int) -> bool:
+        with self._timeline_cond:
+            return (
+                not self._stop_requested
+                and self._lane_generations.get(lane_id) == generation
+            )
 
     def _run_card_loop(self) -> None:
         while True:
@@ -375,17 +389,14 @@ class ThumbnailWorker:
     def _run_timeline_loop(self) -> None:
         while True:
             with self._timeline_cond:
-                while self._pending_timeline_batch is None and not self._stop_requested:
+                while not self._pending_lane_batches and not self._stop_requested:
                     self._timeline_cond.wait()
                 if self._stop_requested:
                     return
-                batch = self._pending_timeline_batch
-                self._pending_timeline_batch = None
+                lane_id, batch = self._pending_lane_batches.popitem(last=True)
 
-            if batch is None:
-                continue
             generation, project_repo, raw_requests = batch
-            if not self._is_timeline_generation_current(generation):
+            if not self._is_lane_generation_current(lane_id, generation):
                 continue
 
             with self._card_cond:
@@ -410,7 +421,7 @@ class ThumbnailWorker:
             pending_db_writes: list[tuple[str, int, int, bytes]] = []
             try:
                 for req in ordered_requests:
-                    if not self._is_timeline_generation_current(generation):
+                    if not self._is_lane_generation_current(lane_id, generation):
                         break
 
                     try:
@@ -424,7 +435,9 @@ class ThumbnailWorker:
                             if nearest is not None:
                                 cached_frame, cached_bytes = nearest
                                 if (
-                                    self._is_timeline_generation_current(generation)
+                                    self._is_lane_generation_current(
+                                        lane_id, generation
+                                    )
                                     and self._on_thumbnail_ready is not None
                                 ):
                                     self._on_thumbnail_ready(
@@ -440,7 +453,9 @@ class ThumbnailWorker:
                             )
                             if cached_exact is not None:
                                 if (
-                                    self._is_timeline_generation_current(generation)
+                                    self._is_lane_generation_current(
+                                        lane_id, generation
+                                    )
                                     and self._on_thumbnail_ready is not None
                                 ):
                                     self._on_thumbnail_ready(
@@ -451,7 +466,7 @@ class ThumbnailWorker:
                                     )
                                 continue
 
-                        if not self._is_timeline_generation_current(generation):
+                        if not self._is_lane_generation_current(lane_id, generation):
                             break
 
                         frame_rgb = self._timeline_pool.read_frame_rgb(
@@ -459,7 +474,7 @@ class ThumbnailWorker:
                         )
                         if frame_rgb is None:
                             continue
-                        if not self._is_timeline_generation_current(generation):
+                        if not self._is_lane_generation_current(lane_id, generation):
                             break
 
                         jpeg_bytes = encode_rgb_to_jpeg(
@@ -476,7 +491,7 @@ class ThumbnailWorker:
                             (req.asset.id, req.frame_index, req.max_width, jpeg_bytes)
                         )
                         if (
-                            self._is_timeline_generation_current(generation)
+                            self._is_lane_generation_current(lane_id, generation)
                             and self._on_thumbnail_ready is not None
                         ):
                             self._on_thumbnail_ready(

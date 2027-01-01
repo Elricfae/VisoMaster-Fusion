@@ -9,6 +9,9 @@ from uuid import uuid4
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+TimelineTarget = Literal["preview", "editor"]
+PREVIEW_TRACK_ID: str = "__preview__"
+
 
 def new_entity_id() -> str:
     """Generate a collision-free UUID4 hex string for database primary keys."""
@@ -191,6 +194,10 @@ class ExportProfile(DomainModel):
     video_codec: str = "h264"
     quality_crf: int = 18
     include_audio: bool = True
+    fps_mode: Literal["cfr", "vfr"] = "cfr"
+    output_fps: float | None = None
+    fps_conversion_mode: Literal["nearest", "frame_blend"] = "nearest"
+    preview_during_export: bool = True
 
 
 class JobRecord(DomainModel):

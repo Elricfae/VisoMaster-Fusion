@@ -240,7 +240,9 @@ class PipelineExecutor:
             return PipelineContext(frame_rgb=frame_rgb, frame_index=frame_index)
 
         with self._exec_lock:
-            context = PipelineContext(frame_rgb=frame_rgb.copy(), frame_index=frame_index)
+            context = PipelineContext(
+                frame_rgb=frame_rgb.copy(), frame_index=frame_index
+            )
 
             # Phase 1: Global pre-face stages (detection, landmarks, embeddings).
             for stage_config in global_pre:

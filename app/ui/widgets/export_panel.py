@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from PySide6 import QtCore, QtWidgets
 
 from app.core.models import ExportProfile, JobRecord
+from app.ui.widgets.responsive_layout import FlowLayout
 
 
 class ExportPanel(QtWidgets.QWidget):
@@ -44,11 +46,19 @@ class ExportPanel(QtWidgets.QWidget):
         form.addRow("Output:", path_row)
 
         self._container_combo = QtWidgets.QComboBox()
+        self._container_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._container_combo.setMinimumContentsLength(6)
         self._container_combo.addItems(["mp4", "mkv", "mov"])
         self._container_combo.currentTextChanged.connect(self._sync_output_extension)
         form.addRow("Container:", self._container_combo)
 
         self._codec_combo = QtWidgets.QComboBox()
+        self._codec_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._codec_combo.setMinimumContentsLength(8)
         self._codec_combo.addItem("H.264 (NVENC / x264)", "h264")
         self._codec_combo.addItem("H.265 / HEVC", "h265")
         self._codec_combo.addItem("Apple ProRes 422 HQ", "prores")
@@ -63,10 +73,53 @@ class ExportPanel(QtWidgets.QWidget):
         )
         form.addRow("Quality (CRF/CQ):", self._crf_spin)
 
+        self._fps_combo = QtWidgets.QComboBox()
+        self._fps_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._fps_combo.setMinimumContentsLength(8)
+        self._fps_combo.addItem("Auto (Highest Clip FPS — CFR)", "cfr:auto")
+        self._fps_combo.addItem("Variable FPS (Keep Native — VFR)", "vfr")
+        self._fps_combo.addItem("60 fps (CFR)", "cfr:60")
+        self._fps_combo.addItem("50 fps (CFR)", "cfr:50")
+        self._fps_combo.addItem("30 fps (CFR)", "cfr:30")
+        self._fps_combo.addItem("25 fps (CFR)", "cfr:25")
+        self._fps_combo.addItem("24 fps (CFR)", "cfr:24")
+        self._fps_combo.currentIndexChanged.connect(self._sync_fps_mode_ui)
+        form.addRow("Output FPS:", self._fps_combo)
+
+        self._resampling_combo = QtWidgets.QComboBox()
+        self._resampling_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._resampling_combo.setMinimumContentsLength(8)
+        self._resampling_combo.addItem("Nearest Frame (Crisp / Fast)", "nearest")
+        self._resampling_combo.addItem("Frame Blend (Smooth)", "frame_blend")
+        form.addRow("FPS Resampling:", self._resampling_combo)
+
+        self._vfr_warning_label = QtWidgets.QLabel(
+            "⚠ Variable FPS keeps native clip rates with zero resampling, but may "
+            "cause seeking issues, stutter, or A/V desync in some players and editors."
+        )
+        self._vfr_warning_label.setProperty("role", "warning")
+        self._vfr_warning_label.setWordWrap(True)
+        self._vfr_warning_label.hide()
+        form.addRow("", self._vfr_warning_label)
+
         self._audio_checkbox = QtWidgets.QCheckBox("Include Audio")
         self._audio_checkbox.setChecked(True)
         form.addRow("", self._audio_checkbox)
+
+        self._preview_export_checkbox = QtWidgets.QCheckBox(
+            "Preview Render in Viewport"
+        )
+        self._preview_export_checkbox.setChecked(True)
+        self._preview_export_checkbox.setToolTip(
+            "Display rendered frames live in the central Viewport during direct export"
+        )
+        form.addRow("", self._preview_export_checkbox)
         root_layout.addLayout(form)
+        self._sync_fps_mode_ui()
 
         action_row = QtWidgets.QHBoxLayout()
         self._export_btn = QtWidgets.QPushButton("Export Now")
@@ -87,38 +140,68 @@ class ExportPanel(QtWidgets.QWidget):
         self._status_label.setProperty("role", "muted")
         root_layout.addWidget(self._status_label)
 
-        jobs_header = QtWidgets.QHBoxLayout()
-        jobs_header.addWidget(QtWidgets.QLabel("Jobs Queue (SQLite):"))
-        jobs_header.addStretch(1)
+        root_layout.addWidget(QtWidgets.QLabel("Jobs Queue (SQLite):"))
+        self._jobs_actions_container = QtWidgets.QWidget(self)
+        jobs_actions = FlowLayout(
+            self._jobs_actions_container, margin=0, h_spacing=4, v_spacing=4
+        )
 
         run_queue_btn = QtWidgets.QPushButton("Run Queue")
         run_queue_btn.clicked.connect(lambda _c=False: self.run_queue_requested.emit())
-        jobs_header.addWidget(run_queue_btn)
+        jobs_actions.addWidget(run_queue_btn)
 
         cancel_queue_btn = QtWidgets.QPushButton("Stop")
         cancel_queue_btn.clicked.connect(
             lambda _c=False: self.cancel_queue_requested.emit()
         )
-        jobs_header.addWidget(cancel_queue_btn)
+        jobs_actions.addWidget(cancel_queue_btn)
 
         clear_btn = QtWidgets.QPushButton("Clear Done")
         clear_btn.clicked.connect(
             lambda _c=False: self.clear_finished_jobs_requested.emit()
         )
-        jobs_header.addWidget(clear_btn)
-        root_layout.addLayout(jobs_header)
+        jobs_actions.addWidget(clear_btn)
+        root_layout.addWidget(self._jobs_actions_container)
 
         self._jobs_list = QtWidgets.QListWidget()
         root_layout.addWidget(self._jobs_list, stretch=1)
 
+    def _sync_fps_mode_ui(self) -> None:
+        fps_key = str(self._fps_combo.currentData() or "cfr:auto")
+        is_vfr = fps_key == "vfr"
+        self._vfr_warning_label.setVisible(is_vfr)
+        self._resampling_combo.setEnabled(not is_vfr)
+        self._resampling_combo.setToolTip(
+            "Not used in Variable FPS mode — clips keep their exact native frames"
+            if is_vfr
+            else "How mixed-FPS clips are resampled into the constant target FPS"
+        )
+
     def build_export_profile(self) -> ExportProfile:
         """Build an ``ExportProfile`` snapshot from the current form controls."""
+        fps_key = str(self._fps_combo.currentData() or "cfr:auto")
+        fps_mode: Literal["cfr", "vfr"]
+        if fps_key == "vfr":
+            fps_mode = "vfr"
+            output_fps: float | None = None
+        else:
+            fps_mode = "cfr"
+            suffix = fps_key.split(":", 1)[1] if ":" in fps_key else "auto"
+            output_fps = None if suffix == "auto" else float(suffix)
+        conv_raw = str(self._resampling_combo.currentData() or "nearest")
+        conv_mode: Literal["nearest", "frame_blend"] = (
+            "frame_blend" if conv_raw == "frame_blend" else "nearest"
+        )
         return ExportProfile(
             output_path=self._output_path_edit.text().strip(),
             container=self._container_combo.currentText(),
             video_codec=str(self._codec_combo.currentData()),
             quality_crf=int(self._crf_spin.value()),
             include_audio=self._audio_checkbox.isChecked(),
+            fps_mode=fps_mode,
+            output_fps=output_fps,
+            fps_conversion_mode=conv_mode,
+            preview_during_export=self._preview_export_checkbox.isChecked(),
         )
 
     def set_export_running(self, running: bool, status_text: str = "") -> None:

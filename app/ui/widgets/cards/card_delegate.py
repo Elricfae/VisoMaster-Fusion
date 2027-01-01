@@ -154,7 +154,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
     def sizeHint(
         self,
         option: QtWidgets.QStyleOptionViewItem,
-        index: QtCore.QModelIndex,
+        index: QtCore.QModelIndex | QtCore.QPersistentModelIndex,
     ) -> QtCore.QSize:
         """Return full viewport width for folder headers, or fixed card grid size."""
         if bool(index.data(IS_GROUP_HEADER_ROLE)):
@@ -179,7 +179,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
         self,
         painter: QtGui.QPainter,
         option: QtWidgets.QStyleOptionViewItem,
-        index: QtCore.QModelIndex,
+        index: QtCore.QModelIndex | QtCore.QPersistentModelIndex,
     ) -> None:
         """Render either a collapsible folder header or a rounded media/face card."""
         if bool(index.data(IS_GROUP_HEADER_ROLE)):
@@ -334,7 +334,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
         self,
         painter: QtGui.QPainter,
         option: QtWidgets.QStyleOptionViewItem,
-        index: QtCore.QModelIndex,
+        index: QtCore.QModelIndex | QtCore.QPersistentModelIndex,
     ) -> None:
         """Draw a full-width collapsible folder bar with count badge and progress fill."""
         painter.save()

@@ -36,6 +36,63 @@ QFrame[role="card"], QFrame[role="overlay"] {
     border-radius: 6px;
 }
 
+QFrame[role="timeline_lane"] {
+    background-color: $bg_surface;
+    border: 1px solid $border;
+    border-radius: 5px;
+}
+
+QFrame[role="timeline_lane"][active="true"] {
+    border: 1.5px solid $accent;
+}
+
+QLabel[role="lane_badge"] {
+    background-color: $accent;
+    color: $bg_base;
+    font-size: 8pt;
+    font-weight: 700;
+    border-radius: 3px;
+    padding: 1px 5px;
+}
+
+QLabel[role="warning_badge"] {
+    background-color: rgba(217, 83, 79, 28);
+    color: $danger;
+    border: 1px solid $danger;
+    font-size: 8pt;
+    font-weight: 700;
+    border-radius: 3px;
+    padding: 1px 6px;
+}
+
+QLabel[role="viewport_badge"] {
+    background-color: rgba(18, 20, 23, 205);
+    color: $text_secondary;
+    border: 1px solid $border;
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-weight: 600;
+}
+
+QLabel[role="viewport_badge"][preview="true"] {
+    border-color: $accent;
+    color: $accent;
+}
+
+QLabel[role="viewport_badge"][recording="true"] {
+    border-color: $danger;
+    color: $danger;
+}
+
+QWidget[role="fit_grip"] {
+    background-color: transparent;
+    border-top: 2px solid $border;
+}
+
+QWidget[role="fit_grip"]:hover {
+    border-top: 2px solid $accent;
+}
+
 QLabel[role="muted"] {
     color: $text_muted;
 }
@@ -67,17 +124,28 @@ QPushButton:pressed, QToolButton:checked {
     color: $bg_base;
 }
 
+QToolButton[role="danger_toggle"]:checked {
+    background-color: $danger;
+    border-color: $danger;
+    color: #ffffff;
+    font-weight: 600;
+}
+
 QPushButton:disabled, QToolButton:disabled {
     color: $text_muted;
     background-color: $bg_surface;
 }
 
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QScrollArea {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QListWidget, QScrollArea {
     background-color: $bg_surface;
     color: $text_primary;
     border: 1px solid $border;
     border-radius: 4px;
     padding: 3px 6px;
+}
+
+QSpinBox[role="mono"], QTimeEdit[role="mono"] {
+    font-family: "$font_mono";
 }
 
 QListWidget::item:selected, QMenu::item:selected {

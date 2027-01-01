@@ -13,6 +13,7 @@ from app.core.models import PersonRecord, ThemeTokens
 from app.media.frame_source import IMAGE_EXTENSIONS
 from app.media.thumbnails import encode_rgb_to_jpeg
 from app.ui.widgets.cards import CardLayoutMode, CardManager, CardSizePreset
+from app.ui.widgets.responsive_layout import FlowLayout
 
 
 class PersonsPanel(QtWidgets.QWidget):
@@ -38,7 +39,10 @@ class PersonsPanel(QtWidgets.QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
 
-        controls_row = QtWidgets.QHBoxLayout()
+        self._controls_container = QtWidgets.QWidget(self)
+        controls_row = FlowLayout(
+            self._controls_container, margin=0, h_spacing=4, v_spacing=4
+        )
         add_btn = QtWidgets.QPushButton("+ Person")
         add_btn.clicked.connect(self._on_add_person)
         controls_row.addWidget(add_btn)
@@ -57,7 +61,7 @@ class PersonsPanel(QtWidgets.QWidget):
         delete_btn = QtWidgets.QPushButton("Delete")
         delete_btn.clicked.connect(self._on_delete_person)
         controls_row.addWidget(delete_btn)
-        layout.addLayout(controls_row)
+        layout.addWidget(self._controls_container)
 
         size_row = QtWidgets.QHBoxLayout()
         size_row.addWidget(QtWidgets.QLabel("Face Cards (1:1):"))
@@ -204,14 +208,5 @@ class PersonsPanel(QtWidgets.QWidget):
             menu.addAction("+ New Person...", self._on_add_person)
             menu.addSeparator()
 
-        size_menu = menu.addMenu("Card Size")
-        for preset in (
-            CardSizePreset.SMALL,
-            CardSizePreset.MEDIUM,
-            CardSizePreset.LARGE,
-        ):
-            size_menu.addAction(
-                preset.value,
-                lambda p=preset: self.card_manager.apply_size_preset(p),
-            )
+        self.card_manager.add_size_preset_submenu(menu)
         menu.exec(self._card_list.viewport().mapToGlobal(point))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+from functools import partial
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
@@ -285,3 +286,16 @@ class CardManager(QtCore.QObject):
         item.setData(THUMBNAIL_KEY_ROLE, next(_THUMBNAIL_KEY_COUNTER))
         if badge_text is not None:
             item.setData(CARD_BADGE_ROLE, badge_text)
+
+    def add_size_preset_submenu(
+        self, menu: QtWidgets.QMenu, title: str = "Card Size"
+    ) -> QtWidgets.QMenu:
+        """Attach a Small/Medium/Large card-size preset submenu onto ``menu``."""
+        size_menu = menu.addMenu(title)
+        for preset in (
+            CardSizePreset.SMALL,
+            CardSizePreset.MEDIUM,
+            CardSizePreset.LARGE,
+        ):
+            size_menu.addAction(preset.value, partial(self.apply_size_preset, preset))
+        return size_menu

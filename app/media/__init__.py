@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.media.compositor import TimelineCompositor
+from app.media.compositor import TimelineCompositor, blend_rgb_frames
 from app.media.exporter import (
     JobQueueRunner,
     VideoExporter,
@@ -19,7 +19,7 @@ from app.media.frame_source import (
     normalize_media_path,
     probe_media_file,
 )
-from app.media.playback import PlaybackClock, extract_audio_pcm_s16le
+from app.media.playback import PlaybackClock
 from app.media.thumbnails import (
     ThumbnailWorker,
     encode_rgb_to_jpeg,
@@ -30,7 +30,7 @@ from app.media.timeline_ops import (
     duplicate_clip_at_frame,
     find_adjacent_clips,
     find_non_overlapping_insert_frame,
-    move_clip,
+    has_unintended_overlap,
     pack_track_clips,
     prune_invalid_transitions,
     resolve_clip_at_frame,
@@ -50,15 +50,15 @@ __all__ = [
     "VIDEO_EXTENSIONS",
     "VideoExporter",
     "WebcamSource",
+    "blend_rgb_frames",
     "build_transition",
     "duplicate_clip_at_frame",
     "encode_rgb_to_jpeg",
     "extract_asset_thumbnail_jpeg",
-    "extract_audio_pcm_s16le",
     "find_adjacent_clips",
     "find_non_overlapping_insert_frame",
     "fit_frame_to_canvas",
-    "move_clip",
+    "has_unintended_overlap",
     "normalize_media_path",
     "pack_track_clips",
     "probe_available_ffmpeg_encoders",

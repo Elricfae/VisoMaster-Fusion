@@ -164,7 +164,9 @@ class SettingsPanel(QtWidgets.QWidget):
 
         self._thumb_quality_spin.setValue(app_settings.thumbnail_jpeg_quality)
         self._thumb_queue_spin.setValue(app_settings.thumbnail_max_queue)
-        self._max_zoom_frames_spin.setValue(app_settings.timeline_max_zoom_visible_frames)
+        self._max_zoom_frames_spin.setValue(
+            app_settings.timeline_max_zoom_visible_frames
+        )
         self._image_dur_spin.setValue(app_settings.default_image_duration_sec)
         self._show_labels_cb.setChecked(app_settings.show_media_card_labels)
         self._confirm_trash_cb.setChecked(app_settings.confirm_delete_to_trash)

@@ -272,7 +272,7 @@ class PipelinePanel(QtWidgets.QWidget):
         """Clear and reconstruct all collapsible cards for the active scope."""
         while self._cards_layout.count() > 1:
             layout_item = self._cards_layout.takeAt(0)
-            widget = layout_item.widget()
+            widget = layout_item.widget() if layout_item is not None else None
             if widget is not None:
                 widget.deleteLater()
 

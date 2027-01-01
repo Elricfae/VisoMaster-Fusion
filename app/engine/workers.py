@@ -22,7 +22,7 @@ from app.engine.pipeline import PipelineExecutor
 logger = logging.getLogger(__name__)
 
 FrameProvider = Callable[[], np.ndarray | None]
-ResultCallback = Callable[[np.ndarray, PipelineContext, float], None]
+ResultCallback = Callable[[np.ndarray, PipelineContext, float, int], None]
 ErrorCallback = Callable[[str], None]
 
 
@@ -36,6 +36,7 @@ class _PreviewRequest:
     keyframes: tuple[KeyframeRecord, ...]
     frame_rgb: np.ndarray | None = None
     frame_provider: FrameProvider | None = None
+    request_token: int = 0
 
 
 class PreviewWorker:
@@ -71,6 +72,7 @@ class PreviewWorker:
         keyframes: Sequence[KeyframeRecord] = (),
         *,
         frame_provider: FrameProvider | None = None,
+        request_token: int = 0,
     ) -> None:
         """Schedule a preview render, replacing any unstarted older scrub/play request."""
         if frame_rgb is None and frame_provider is None:
@@ -82,6 +84,7 @@ class PreviewWorker:
             keyframes=tuple(keyframes),
             frame_rgb=frame_rgb,
             frame_provider=frame_provider,
+            request_token=int(request_token),
         )
         with self._condition:
             if self._stop_requested:
@@ -134,7 +137,12 @@ class PreviewWorker:
                 )
                 elapsed_ms = (time.perf_counter() - start_time) * 1000.0
                 if self._on_result is not None:
-                    self._on_result(raw_frame_rgb, result_context, elapsed_ms)
+                    self._on_result(
+                        raw_frame_rgb,
+                        result_context,
+                        elapsed_ms,
+                        active_request.request_token,
+                    )
             except Exception as exc:
                 logger.exception("Preview pipeline execution failed.")
                 if self._on_error is not None:

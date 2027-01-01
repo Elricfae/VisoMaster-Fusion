@@ -9,7 +9,7 @@ import numpy as np
 
 from app.core.models import MediaAsset, TimelineClip, TimelineTransition
 from app.media.frame_source import MediaSourcePool, fit_frame_to_canvas
-from app.media.timeline_ops import resolve_clip_at_frame
+from app.media.timeline_ops import find_overlapping_clips_at_frame
 
 
 @dataclass(frozen=True)
@@ -37,10 +37,10 @@ def _scale_frame_brightness(frame_rgb: np.ndarray, alpha: float) -> np.ndarray:
     return np.clip(frame_rgb.astype(np.float32) * clamped, 0.0, 255.0).astype(np.uint8)
 
 
-def _blend_two_frames(
+def blend_rgb_frames(
     outgoing_rgb: np.ndarray, incoming_rgb: np.ndarray, incoming_weight: float
 ) -> np.ndarray:
-    """Linearly crossfade between ``outgoing_rgb`` and ``incoming_rgb``."""
+    """Linearly blend two uint8 RGB frames with weight ``incoming_weight``."""
     weight = max(0.0, min(1.0, float(incoming_weight)))
     blended = (outgoing_rgb.astype(np.float32) * (1.0 - weight)) + (
         incoming_rgb.astype(np.float32) * weight
@@ -66,33 +66,88 @@ class TimelineCompositor:
         default_fps: float = 30.0,
     ) -> RenderedTimelineFrame | None:
         """Render the composed frame at ``frame_index`` with clip FPS and container PTS."""
-        active_clip = resolve_clip_at_frame(clips, frame_index)
-        if active_clip is None:
-            return None
-
-        asset = assets_by_id.get(active_clip.asset_id)
-        if asset is None:
-            return None
-
-        primary_frame, pts_sec, source_frame_index = self._read_clip_canvas_frame_info(
-            active_clip, asset, frame_index, canvas_width, canvas_height
-        )
-        if primary_frame is None:
+        covering = find_overlapping_clips_at_frame(clips, frame_index)
+        if not covering:
             return None
 
         clips_by_id = {clip.id: clip for clip in clips}
-        composed_rgb = self._apply_transitions(
-            primary_frame=primary_frame,
-            active_clip=active_clip,
-            frame_index=frame_index,
-            transitions=transitions,
-            clips_by_id=clips_by_id,
-            assets_by_id=assets_by_id,
-            canvas_width=canvas_width,
-            canvas_height=canvas_height,
-        )
-
         safe_default_fps = max(1.0, float(default_fps))
+
+        # Overlapping clips (true crossfade): decode live moving frames from both clips.
+        if len(covering) >= 2:
+            out_clip, in_clip = covering[0], covering[1]
+            out_asset = assets_by_id.get(out_clip.asset_id)
+            in_asset = assets_by_id.get(in_clip.asset_id)
+            if out_asset is None or in_asset is None:
+                return None
+
+            out_rgb, out_pts, out_src = self._read_clip_canvas_frame_info(
+                out_clip, out_asset, frame_index, canvas_width, canvas_height
+            )
+            in_rgb, in_pts, in_src = self._read_clip_canvas_frame_info(
+                in_clip, in_asset, frame_index, canvas_width, canvas_height
+            )
+            if out_rgb is None and in_rgb is None:
+                return None
+
+            overlap_start = in_clip.timeline_start_frame
+            overlap_end = out_clip.timeline_start_frame + out_clip.duration_frames
+            overlap_len = max(1, overlap_end - overlap_start)
+            offset = max(0, min(overlap_len - 1, frame_index - overlap_start))
+            progress = (offset + 1) / float(overlap_len + 1)
+
+            if out_rgb is not None and in_rgb is not None:
+                composed_rgb = blend_rgb_frames(out_rgb, in_rgb, progress)
+            elif in_rgb is not None:
+                composed_rgb = in_rgb
+            else:
+                assert out_rgb is not None
+                composed_rgb = out_rgb
+
+            # Use outgoing clip metadata for first half, incoming for second half.
+            use_incoming = offset >= (overlap_len // 2)
+            active_clip = in_clip if use_incoming else out_clip
+            asset = in_asset if use_incoming else out_asset
+            pts_sec = in_pts if use_incoming else out_pts
+            source_frame_index = in_src if use_incoming else out_src
+
+            composed_rgb = self._apply_transitions(
+                primary_frame=composed_rgb,
+                active_clip=active_clip,
+                frame_index=frame_index,
+                transitions=transitions,
+                clips_by_id=clips_by_id,
+                assets_by_id=assets_by_id,
+                canvas_width=canvas_width,
+                canvas_height=canvas_height,
+                skip_crossfade=True,
+            )
+        else:
+            active_clip = covering[0]
+            single_asset = assets_by_id.get(active_clip.asset_id)
+            if single_asset is None:
+                return None
+            asset = single_asset
+
+            primary_frame, pts_sec, source_frame_index = (
+                self._read_clip_canvas_frame_info(
+                    active_clip, asset, frame_index, canvas_width, canvas_height
+                )
+            )
+            if primary_frame is None:
+                return None
+
+            composed_rgb = self._apply_transitions(
+                primary_frame=primary_frame,
+                active_clip=active_clip,
+                frame_index=frame_index,
+                transitions=transitions,
+                clips_by_id=clips_by_id,
+                assets_by_id=assets_by_id,
+                canvas_width=canvas_width,
+                canvas_height=canvas_height,
+            )
+
         clip_fps = (
             float(asset.frames_per_second)
             if asset.kind == "video" and asset.frames_per_second > 0.0
@@ -169,23 +224,6 @@ class TimelineCompositor:
             source_frame_index,
         )
 
-    def _read_clip_canvas_frame(
-        self,
-        clip: TimelineClip,
-        timeline_frame_index: int,
-        assets_by_id: Mapping[str, MediaAsset],
-        canvas_width: int,
-        canvas_height: int,
-    ) -> np.ndarray | None:
-        """Decode ``clip`` at ``timeline_frame_index`` and letterbox to canvas."""
-        asset = assets_by_id.get(clip.asset_id)
-        if asset is None:
-            return None
-        canvas_rgb, _pts, _src_idx = self._read_clip_canvas_frame_info(
-            clip, asset, timeline_frame_index, canvas_width, canvas_height
-        )
-        return canvas_rgb
-
     def _apply_transitions(
         self,
         primary_frame: np.ndarray,
@@ -196,6 +234,8 @@ class TimelineCompositor:
         assets_by_id: Mapping[str, MediaAsset],
         canvas_width: int,
         canvas_height: int,
+        *,
+        skip_crossfade: bool = False,
     ) -> np.ndarray:
         """Evaluate every transition referencing ``active_clip`` at ``frame_index``."""
         output_frame = primary_frame
@@ -240,9 +280,10 @@ class TimelineCompositor:
                         alpha = (offset + 1) / float(half_in)
                         output_frame = _scale_frame_brightness(output_frame, alpha)
 
-            # Crossfade blends outgoing tail with incoming head across the cut.
+            # Fallback for non-overlapping legacy crossfades: read moving handles when available.
             elif (
-                transition.kind == "crossfade"
+                not skip_crossfade
+                and transition.kind == "crossfade"
                 and transition.outgoing_clip_id is not None
                 and transition.incoming_clip_id is not None
             ):
@@ -250,41 +291,49 @@ class TimelineCompositor:
                 in_clip = clips_by_id.get(transition.incoming_clip_id)
                 if out_clip is None or in_clip is None:
                     continue
+                if in_clip.timeline_start_frame < (
+                    out_clip.timeline_start_frame + out_clip.duration_frames
+                ):
+                    continue
 
                 half_out = max(1, duration // 2)
                 half_in = max(1, duration - half_out)
                 if active_clip.id == out_clip.id:
                     remaining = clip_end - frame_index
                     if 0 < remaining <= half_out:
-                        progress = (half_out - remaining + 1) / float(duration)
-                        in_frame = self._read_clip_canvas_frame(
-                            in_clip,
-                            in_clip.timeline_start_frame,
-                            assets_by_id,
-                            canvas_width,
-                            canvas_height,
-                        )
-                        if in_frame is not None:
-                            output_frame = _blend_two_frames(
-                                output_frame, in_frame, progress
+                        progress = (half_out - remaining + 1) / float(duration + 1)
+                        in_asset = assets_by_id.get(in_clip.asset_id)
+                        if in_asset is not None:
+                            in_src = max(0, in_clip.source_in_frame - remaining)
+                            raw_in, _ = self._source_pool.read_frame_with_pts(
+                                in_asset, 0 if in_asset.kind != "video" else in_src
                             )
+                            if raw_in is not None:
+                                in_frame = fit_frame_to_canvas(
+                                    raw_in, canvas_width, canvas_height
+                                )
+                                output_frame = blend_rgb_frames(
+                                    output_frame, in_frame, progress
+                                )
                 elif active_clip.id == in_clip.id:
                     offset = frame_index - clip_start
                     if 0 <= offset < half_in:
-                        progress = (half_out + offset + 1) / float(duration)
-                        out_tail_frame = out_clip.timeline_start_frame + max(
-                            0, out_clip.duration_frames - 1
-                        )
-                        out_frame = self._read_clip_canvas_frame(
-                            out_clip,
-                            out_tail_frame,
-                            assets_by_id,
-                            canvas_width,
-                            canvas_height,
-                        )
-                        if out_frame is not None:
-                            output_frame = _blend_two_frames(
-                                out_frame, output_frame, progress
+                        progress = (half_out + offset + 1) / float(duration + 1)
+                        out_asset = assets_by_id.get(out_clip.asset_id)
+                        if out_asset is not None:
+                            max_src = max(0, out_asset.frame_count - 1)
+                            out_src = min(
+                                max_src, out_clip.source_out_frame + offset + 1
                             )
+                            raw_out, _ = self._source_pool.read_frame_with_pts(
+                                out_asset, 0 if out_asset.kind != "video" else out_src
+                            )
+                            if raw_out is not None:
+                                out_frame = fit_frame_to_canvas(
+                                    raw_out, canvas_width, canvas_height
+                                )
+                                output_frame = blend_rgb_frames(
+                                    out_frame, output_frame, progress
+                                )
 
         return output_frame

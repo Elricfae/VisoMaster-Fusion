@@ -133,7 +133,10 @@ class SoundStretcher:
 
         wanted = target[0] * AUDIO_RATE
         speed = target[1]
-        if self._position is None or abs(wanted - self._position) > _JUMP_SEC * AUDIO_RATE:
+        if (
+            self._position is None
+            or abs(wanted - self._position) > _JUMP_SEC * AUDIO_RATE
+        ):
             self._position = wanted
             start = round(wanted)
         else:
@@ -227,7 +230,9 @@ class SoundReader:
             "f32le",
             "pipe:1",
         ]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        )
         try:
             self._process = subprocess.Popen(
                 args,

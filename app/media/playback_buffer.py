@@ -249,7 +249,11 @@ class PlaybackBufferWorker:
                         black_arr: np.ndarray = np.zeros(
                             (state.canvas_height, state.canvas_width, 3), dtype=np.uint8
                         )
-                        black_cache = (state.canvas_width, state.canvas_height, black_arr)
+                        black_cache = (
+                            state.canvas_width,
+                            state.canvas_height,
+                            black_arr,
+                        )
                     raw_rgb = black_cache[2]
                     processed_rgb = raw_rgb
                     face_count = 0

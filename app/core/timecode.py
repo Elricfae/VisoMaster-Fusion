@@ -57,3 +57,24 @@ def parse_timecode(timecode_text: str, frames_per_second: float) -> int:
 
     total_seconds = (hours * 3600) + (minutes * 60) + seconds
     return (total_seconds * nominal_fps) + frame_part
+
+
+def format_duration_hms(duration_seconds: float) -> str:
+    """Format a non-negative duration in seconds as ``HH:MM:SS``."""
+    total_seconds = int(round(max(0.0, float(duration_seconds))))
+    total_minutes, second_remainder = divmod(total_seconds, 60)
+    hours, minute_remainder = divmod(total_minutes, 60)
+    return f"{hours:02d}:{minute_remainder:02d}:{second_remainder:02d}"
+
+
+def parse_duration_hms(hms_text: str) -> float:
+    """Parse an ``HH:MM:SS`` duration string into total seconds."""
+    segments = hms_text.strip().split(":")
+    if len(segments) != 3:
+        raise ValueError(f"Expected HH:MM:SS duration, got {hms_text!r}.")
+
+    hours, minutes, seconds = (int(segment) for segment in segments)
+    if min(hours, minutes, seconds) < 0 or minutes >= 60 or seconds >= 60:
+        raise ValueError(f"Invalid HH:MM:SS duration: {hms_text!r}.")
+
+    return float((hours * 3600) + (minutes * 60) + seconds)

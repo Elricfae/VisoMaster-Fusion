@@ -8,6 +8,14 @@ from PySide6 import QtCore, QtGui
 from PySide6.QtCore import Qt
 
 from app.core.models import ThemeTokens, TimelineClip, TimelineTransition
+from app.media.timeline_ops import TransitionKind
+
+TRANSITION_MENU_PRESETS: tuple[tuple[str, TransitionKind, int], ...] = (
+    ("Fade In (15f)", "fade_in", 15),
+    ("Fade Out (15f)", "fade_out", 15),
+    ("Fade to Black (20f)", "fade_to_black", 20),
+    ("Crossfade (20f)", "crossfade", 20),
+)
 
 _TRANSITION_LABELS: dict[str, str] = {
     "fade_in": "Fade In",
@@ -39,6 +47,26 @@ def compute_transition_rect(
         out_clip = clips_by_id[out_id]
         end_x = frame_to_x(out_clip.timeline_start_frame + out_clip.duration_frames)
         anchor_x = end_x - width_px
+    elif (
+        transition.kind == "crossfade"
+        and out_id is not None
+        and in_id is not None
+        and out_id in clips_by_id
+        and in_id in clips_by_id
+    ):
+        out_clip = clips_by_id[out_id]
+        in_clip = clips_by_id[in_id]
+        out_end = out_clip.timeline_start_frame + out_clip.duration_frames
+        if in_clip.timeline_start_frame < out_end:
+            left_x = frame_to_x(in_clip.timeline_start_frame)
+            right_x = frame_to_x(out_end)
+            actual_w = max(0, right_x - left_x)
+            if actual_w >= 24:
+                return QtCore.QRect(left_x, track_top_px + 2, actual_w, height_px)
+            center_x = (left_x + right_x) // 2
+            return QtCore.QRect(center_x - 12, track_top_px + 2, 24, height_px)
+        cut_x = frame_to_x(out_end)
+        anchor_x = cut_x - (width_px // 2)
     elif out_id is not None and out_id in clips_by_id:
         out_clip = clips_by_id[out_id]
         cut_x = frame_to_x(out_clip.timeline_start_frame + out_clip.duration_frames)

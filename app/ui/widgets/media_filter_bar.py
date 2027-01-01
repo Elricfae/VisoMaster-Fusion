@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from PySide6 import QtCore, QtWidgets
 
+from app.ui.widgets.responsive_layout import FlowLayout
+
 
 @dataclass(frozen=True)
 class MediaFilterState:
@@ -63,6 +65,10 @@ class MediaFilterBar(QtWidgets.QWidget):
         sort_row = QtWidgets.QHBoxLayout()
         sort_row.setSpacing(4)
         self._sort_combo = QtWidgets.QComboBox()
+        self._sort_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._sort_combo.setMinimumContentsLength(6)
         self._sort_combo.addItems(
             ["Name", "File Date", "File Size", "Dimensions", "Frame Length"]
         )
@@ -77,6 +83,10 @@ class MediaFilterBar(QtWidgets.QWidget):
         sort_row.addWidget(self._direction_btn)
 
         self.size_combo = QtWidgets.QComboBox()
+        self.size_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.size_combo.setMinimumContentsLength(5)
         sort_row.addWidget(self.size_combo)
 
         self.group_btn = QtWidgets.QToolButton()
@@ -94,7 +104,8 @@ class MediaFilterBar(QtWidgets.QWidget):
         drawer_layout.setContentsMargins(6, 4, 6, 4)
         drawer_layout.setSpacing(4)
 
-        types_row = QtWidgets.QHBoxLayout()
+        types_container = QtWidgets.QWidget(self._drawer)
+        types_row = FlowLayout(types_container, margin=0, h_spacing=6, v_spacing=4)
         self._videos_cb = QtWidgets.QCheckBox("Videos")
         self._videos_cb.setChecked(True)
         self._videos_cb.toggled.connect(self._emit_filter_changed)
@@ -111,13 +122,12 @@ class MediaFilterBar(QtWidgets.QWidget):
             "Recursively scan nested subfolders when importing a folder"
         )
         types_row.addWidget(self.subfolders_cb)
-        types_row.addStretch(1)
 
         reset_filters_btn = QtWidgets.QToolButton()
         reset_filters_btn.setText("Reset")
         reset_filters_btn.clicked.connect(self.reset_filters)
         types_row.addWidget(reset_filters_btn)
-        drawer_layout.addLayout(types_row)
+        drawer_layout.addWidget(types_container)
 
         dims_row = QtWidgets.QHBoxLayout()
         dims_row.addWidget(QtWidgets.QLabel("Min W:"))

@@ -1,32 +1,190 @@
-"""Visual Timeline dock with viewport-fit exponential zoom, transport, and clip editors."""
+"""Dual-lane NLE Timeline dock hosting stacked Preview (Source) and Editor lanes."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
+from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import Qt
 
-from app.core.models import MediaAsset, ThemeTokens, TimelineClip, TimelineTransition
-from app.core.timecode import format_timecode, frames_to_seconds
-from app.media.timeline_ops import total_timeline_frames
+from app.core.models import (
+    MediaAsset,
+    ThemeTokens,
+    TimelineClip,
+    TimelineTarget,
+    TimelineTransition,
+)
+from app.core.timecode import (
+    format_duration_hms,
+    format_timecode,
+    frames_to_seconds,
+    seconds_to_frames,
+)
+from app.media.timeline_ops import (
+    collect_timeline_video_fps_summary,
+    compute_timeline_duration_seconds,
+    resolve_clip_at_frame,
+    resolve_clip_fps,
+    resolve_effective_fps,
+)
+from app.ui.widgets.responsive_layout import FlowLayout, fit_spinbox_to_text
 from app.ui.widgets.timeline_canvas import TimelineCanvas
+from app.ui.widgets.timeline_lane import TimelineLaneWidget
+from app.ui.widgets.timeline_transitions import TRANSITION_MENU_PRESETS
 
-_ZOOM_SLIDER_MAX = 1000
-_MAX_PIXELS_PER_FRAME = 40.0
-_QT_MAX_WIDGET_WIDTH = 16_777_215
-_WHEEL_SLIDER_STEP = 55
+
+class _TopFitGrip(QtWidgets.QWidget):
+    """Subtle top-edge strip supporting double-click to size-to-fit the Timeline dock."""
+
+    double_clicked = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "fit_grip")
+        self.setFixedHeight(6)
+        self.setCursor(Qt.CursorShape.SplitVCursor)
+        self.setToolTip("Double-click to resize Timeline dock to fit")
+
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class _VolumeToolButton(QtWidgets.QToolButton):
+    """Compact transport button with popup slider & wheel control for playback volume."""
+
+    volume_changed = QtCore.Signal(int)
+
+    def __init__(
+        self, initial_percent: int = 100, parent: QtWidgets.QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._muted = False
+        self._percent = max(0, min(150, int(initial_percent)))
+        self.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.setToolTip(
+            "Playback monitoring volume (does not affect recorded/exported audio).\n"
+            "Click for slider or scroll mouse wheel to adjust."
+        )
+
+        menu = QtWidgets.QMenu(self)
+        popup = QtWidgets.QWidget(menu)
+        layout = QtWidgets.QVBoxLayout(popup)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        header = QtWidgets.QLabel("Playback Volume (monitoring only)")
+        header.setProperty("role", "muted")
+        layout.addWidget(header)
+
+        slider_row = QtWidgets.QHBoxLayout()
+        slider_row.setSpacing(6)
+        self._slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self._slider.setRange(0, 150)
+        self._slider.setSingleStep(5)
+        self._slider.setPageStep(10)
+        self._slider.setValue(self._percent)
+        self._slider.setFixedWidth(140)
+        self._slider.valueChanged.connect(self._on_slider_changed)
+        slider_row.addWidget(self._slider)
+
+        self._value_label = QtWidgets.QLabel(f"{self._percent}%")
+        self._value_label.setProperty("role", "mono")
+        self._value_label.setMinimumWidth(40)
+        self._value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        slider_row.addWidget(self._value_label)
+
+        reset_btn = QtWidgets.QPushButton("100%")
+        reset_btn.setToolTip("Reset playback volume to 100%")
+        reset_btn.clicked.connect(lambda _c=False: self.set_volume_percent(100))
+        slider_row.addWidget(reset_btn)
+        layout.addLayout(slider_row)
+
+        action = QtWidgets.QWidgetAction(menu)
+        action.setDefaultWidget(popup)
+        menu.addAction(action)
+        self.setMenu(menu)
+        self._refresh_label()
+
+    @property
+    def volume_percent(self) -> int:
+        return self._percent
+
+    def set_muted_visual(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        self._refresh_label()
+
+    def set_volume_percent(self, percent: int) -> None:
+        clamped = max(0, min(150, int(percent)))
+        if self._slider.value() != clamped:
+            self._slider.setValue(clamped)
+        else:
+            self._on_slider_changed(clamped)
+
+    def _on_slider_changed(self, value: int) -> None:
+        self._percent = max(0, min(150, int(value)))
+        self._value_label.setText(f"{self._percent}%")
+        self._refresh_label()
+        self.volume_changed.emit(self._percent)
+
+    def _refresh_label(self) -> None:
+        if self._muted or self._percent == 0:
+            icon = "🔇"
+        elif self._percent <= 33:
+            icon = "🔈"
+        elif self._percent <= 66:
+            icon = "🔉"
+        else:
+            icon = "🔊"
+        self.setText(f"{icon} {self._percent}%")
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        delta_y = event.angleDelta().y()
+        if delta_y != 0:
+            step = 5 if delta_y > 0 else -5
+            self.set_volume_percent(self._percent + step)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
 
 class TimelinePanel(QtWidgets.QWidget):
-    """Complete NLE timeline dock hosting transport, viewport-fit zoom, and canvas."""
+    """Stacked dual-lane timeline dock with wrapping transport & dynamic size-to-fit."""
 
+    active_target_changed = QtCore.Signal(str)
+    preview_visibility_changed = QtCore.Signal(bool)
+    fit_height_requested = QtCore.Signal()
     play_toggled = QtCore.Signal(bool)
     step_requested = QtCore.Signal(int)
     loop_toggled = QtCore.Signal(bool)
     audio_mute_toggled = QtCore.Signal(bool)
+    audio_volume_changed = QtCore.Signal(float)
+    clear_stale_thumbnails_requested = QtCore.Signal(str)
+    timeline_thumbnails_requested = QtCore.Signal(str, list)
+
+    # Preview (Source) lane signals
+    preview_playhead_changed = QtCore.Signal(int)
+    preview_clip_split_requested = QtCore.Signal(str, int)
+    preview_clip_edge_trimmed = QtCore.Signal(str, str, int)
+    preview_clip_deleted = QtCore.Signal(str)
+    preview_clip_mute_toggled = QtCore.Signal(str)
+    preview_reset_requested = QtCore.Signal()
+    preview_clear_requested = QtCore.Signal()
+    preview_send_to_editor_requested = QtCore.Signal(str, str)
+    preview_asset_dropped = QtCore.Signal(str)
+
+    # Editor (Sequence) lane signals
     playhead_changed = QtCore.Signal(int)
     clip_updated = QtCore.Signal(object)
     clips_layout_changed = QtCore.Signal(list)
+    clip_edge_trimmed = QtCore.Signal(str, str, int)
     pack_clips_requested = QtCore.Signal()
     clip_split_requested = QtCore.Signal(str, int)
     clip_copy_requested = QtCore.Signal(str)
@@ -40,8 +198,7 @@ class TimelinePanel(QtWidgets.QWidget):
     transition_deleted = QtCore.Signal(str)
     transitions_clear_requested = QtCore.Signal(str)
     asset_dropped_at_frame = QtCore.Signal(str, int)
-    clear_stale_thumbnails_requested = QtCore.Signal()
-    timeline_thumbnails_requested = QtCore.Signal(list)
+    clip_segment_dropped_at_frame = QtCore.Signal(dict, int)
 
     def __init__(
         self,
@@ -51,264 +208,525 @@ class TimelinePanel(QtWidgets.QWidget):
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._fps = 30.0
-        self._playhead_frame = 0
-        self._clips: list[TimelineClip] = []
+        self._active_target: TimelineTarget = "editor"
+        self._sequence_fps_by_target: dict[TimelineTarget, float] = {
+            "preview": 30.0,
+            "editor": 30.0,
+        }
+        self._playhead_by_target: dict[TimelineTarget, int] = {
+            "preview": 0,
+            "editor": 0,
+        }
+        self._fps_display_by_target: dict[TimelineTarget, tuple[str, str]] = {
+            "preview": ("30 fps", "Preview timeline rate: 30.00 fps"),
+            "editor": ("30 fps", "Editor timeline rate: 30.00 fps"),
+        }
+        self._preview_clips: list[TimelineClip] = []
+        self._preview_asset: MediaAsset | None = None
+        self._editor_clips: list[TimelineClip] = []
+        self._editor_assets_by_id: dict[str, MediaAsset] = {}
         self._transitions: list[TimelineTransition] = []
         self._selected_transition: TimelineTransition | None = None
-        self._had_clips = False
-        self._max_zoom_visible_frames = max(5, int(max_zoom_visible_frames))
-        self._max_zoom = 1.0
-        self._zoom_multiplier = 1.0
-        self._suppress_slider_anchor = False
+        self._last_synced_duration_time = QtCore.QTime(0, 0, 0)
 
-        self._build_ui(theme_tokens or ThemeTokens(), audio_enabled)
-        self._apply_zoom_geometry(anchor_mode="none")
+        self._build_ui(
+            theme_tokens or ThemeTokens(),
+            audio_enabled=audio_enabled,
+            max_zoom_visible_frames=max_zoom_visible_frames,
+        )
+        self.set_active_target("editor")
 
-    def _build_ui(self, theme_tokens: ThemeTokens, audio_enabled: bool) -> None:
+    @property
+    def canvas(self) -> TimelineCanvas:
+        """Primary Editor canvas alias."""
+        return self.editor_lane.canvas
+
+    @property
+    def active_target(self) -> TimelineTarget:
+        return self._active_target
+
+    @property
+    def transport_container(self) -> QtWidgets.QWidget:
+        return self._transport_container
+
+    def _build_ui(
+        self,
+        theme_tokens: ThemeTokens,
+        *,
+        audio_enabled: bool,
+        max_zoom_visible_frames: int,
+    ) -> None:
         root_layout = QtWidgets.QVBoxLayout(self)
-        root_layout.setContentsMargins(6, 4, 6, 4)
+        root_layout.setContentsMargins(6, 2, 6, 4)
         root_layout.setSpacing(4)
-        self.canvas = TimelineCanvas(theme_tokens=theme_tokens)
 
-        # Row 1: Transport bar
-        transport_row = QtWidgets.QHBoxLayout()
+        # Double-clickable top fit grip right along the Timeline dock's upper boundary.
+        self._fit_grip = _TopFitGrip(self)
+        self._fit_grip.double_clicked.connect(self.fit_height_requested.emit)
+        root_layout.addWidget(self._fit_grip)
+
+        # Row 1: Responsive wrapping Active Target Switcher + Shared Transport Controls
+        self._transport_container = QtWidgets.QWidget(self)
+        self._transport_layout = FlowLayout(
+            self._transport_container, margin=0, h_spacing=5, v_spacing=3
+        )
+
+        self._preview_target_btn = QtWidgets.QToolButton()
+        self._preview_target_btn.setText("Preview")
+        self._preview_target_btn.setCheckable(True)
+        self._preview_target_btn.setToolTip(
+            "Switch viewport, playback & audio to Preview lane (Alt+1)"
+        )
+        self._preview_target_btn.clicked.connect(
+            lambda _c=False: self._request_target("preview")
+        )
+        self._transport_layout.addWidget(self._preview_target_btn)
+
+        self._editor_target_btn = QtWidgets.QToolButton()
+        self._editor_target_btn.setText("Editor")
+        self._editor_target_btn.setCheckable(True)
+        self._editor_target_btn.setChecked(True)
+        self._editor_target_btn.setToolTip(
+            "Switch viewport, playback & audio to Editor lane (Alt+2)"
+        )
+        self._editor_target_btn.clicked.connect(
+            lambda _c=False: self._request_target("editor")
+        )
+        self._transport_layout.addWidget(self._editor_target_btn)
+
+        self._target_group = QtWidgets.QButtonGroup(self)
+        self._target_group.setExclusive(True)
+        self._target_group.addButton(self._preview_target_btn)
+        self._target_group.addButton(self._editor_target_btn)
+
+        self._toggle_preview_btn = QtWidgets.QToolButton()
+        self._toggle_preview_btn.setCheckable(True)
+        self._toggle_preview_btn.setChecked(True)
+        self._toggle_preview_btn.setText("▾ Preview")
+        self._toggle_preview_btn.setToolTip(
+            "Collapse or expand the Preview lane (auto-resizes dock height)"
+        )
+        self._toggle_preview_btn.toggled.connect(self._on_toggle_preview_lane)
+        self._transport_layout.addWidget(self._toggle_preview_btn)
+
+        self._fit_height_btn = QtWidgets.QToolButton()
+        self._fit_height_btn.setText("⇕ Fit")
+        self._fit_height_btn.setToolTip(
+            "Resize Timeline dock to fit all lanes (or double-click dock top border)"
+        )
+        self._fit_height_btn.clicked.connect(
+            lambda _c=False: self.fit_height_requested.emit()
+        )
+        self._transport_layout.addWidget(self._fit_height_btn)
+
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(QtWidgets.QFrame.Shape.VLine)
+        sep.setFixedSize(2, 18)
+        self._transport_layout.addWidget(sep)
+
         self._play_btn = QtWidgets.QToolButton()
         self._play_btn.setText("▶ Play")
         self._play_btn.setCheckable(True)
         self._play_btn.toggled.connect(self._on_play_toggled)
-        transport_row.addWidget(self._play_btn)
+        self._transport_layout.addWidget(self._play_btn)
 
         prev_btn = QtWidgets.QToolButton()
         prev_btn.setText("◀ -1")
         prev_btn.clicked.connect(lambda _c=False: self.step_requested.emit(-1))
-        transport_row.addWidget(prev_btn)
+        self._transport_layout.addWidget(prev_btn)
 
         next_btn = QtWidgets.QToolButton()
         next_btn.setText("+1 ▶")
         next_btn.clicked.connect(lambda _c=False: self.step_requested.emit(1))
-        transport_row.addWidget(next_btn)
+        self._transport_layout.addWidget(next_btn)
 
         self._loop_btn = QtWidgets.QToolButton()
         self._loop_btn.setText("Loop")
         self._loop_btn.setCheckable(True)
         self._loop_btn.toggled.connect(self.loop_toggled.emit)
-        transport_row.addWidget(self._loop_btn)
+        self._transport_layout.addWidget(self._loop_btn)
 
         self._audio_btn = QtWidgets.QToolButton()
         self._audio_btn.setCheckable(True)
         self._audio_btn.setChecked(not audio_enabled)
         self._audio_btn.setText("Audio Muted" if not audio_enabled else "Audio On")
+        self._audio_btn.setToolTip(
+            "Mute or unmute live playback audio (does not affect export)"
+        )
         self._audio_btn.toggled.connect(self._on_audio_toggled)
-        transport_row.addWidget(self._audio_btn)
+        self._transport_layout.addWidget(self._audio_btn)
+
+        self._volume_btn = _VolumeToolButton(initial_percent=100, parent=self)
+        self._volume_btn.set_muted_visual(not audio_enabled)
+        self._volume_btn.volume_changed.connect(self._on_audio_volume_changed)
+        self._transport_layout.addWidget(self._volume_btn)
 
         self._timecode_label = QtWidgets.QLabel("00:00:00:00")
         self._timecode_label.setProperty("role", "mono")
-        transport_row.addWidget(self._timecode_label)
+        self._transport_layout.addWidget(self._timecode_label)
 
         self._fps_label = QtWidgets.QLabel("30 fps")
         self._fps_label.setProperty("role", "mono")
         self._fps_label.setToolTip("Source clip FPS / measured playback FPS")
-        transport_row.addWidget(self._fps_label)
+        self._transport_layout.addWidget(self._fps_label)
 
-        transport_row.addStretch(1)
+        root_layout.addWidget(self._transport_container)
 
-        self._fit_zoom_btn = QtWidgets.QToolButton()
-        self._fit_zoom_btn.setText("Fit")
-        self._fit_zoom_btn.setToolTip("Fit entire timeline to window width (1.0x)")
-        self._fit_zoom_btn.clicked.connect(lambda _c=False: self.reset_zoom_to_fit())
-        transport_row.addWidget(self._fit_zoom_btn)
+        # Row 2: Stacked Preview + Editor lanes in a vertical QSplitter
+        self._splitter = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        self._splitter.setChildrenCollapsible(False)
 
-        self._zoom_label = QtWidgets.QLabel("1.0x")
-        self._zoom_label.setProperty("role", "mono")
-        self._zoom_label.setMinimumWidth(46)
-        self._zoom_label.setAlignment(
-            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        self.preview_lane = TimelineLaneWidget(
+            lane_role="preview",
+            title="Preview",
+            theme_tokens=theme_tokens,
+            max_zoom_visible_frames=max_zoom_visible_frames,
+            empty_hint=(
+                "Click a video or image in Media to preview, test pipeline, "
+                "Split/Trim & drag segments down to Editor"
+            ),
         )
-        transport_row.addWidget(self._zoom_label)
+        self._build_preview_actions()
 
-        self._zoom_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self._zoom_slider.setRange(0, _ZOOM_SLIDER_MAX)
-        self._zoom_slider.setValue(0)
-        self._zoom_slider.setFixedWidth(120)
-        self._zoom_slider.setToolTip(
-            "Zoom Timeline (1.0x fits window width; Ctrl+Wheel zooms at cursor)"
+        self.editor_lane = TimelineLaneWidget(
+            lane_role="editor",
+            title="Editor",
+            theme_tokens=theme_tokens,
+            max_zoom_visible_frames=max_zoom_visible_frames,
+            empty_hint="Drag clips from Media or cut segments from Preview here",
         )
-        self._zoom_slider.valueChanged.connect(self._on_zoom_slider_changed)
-        transport_row.addWidget(self._zoom_slider)
-        root_layout.addLayout(transport_row)
+        self._build_editor_actions()
 
-        # Row 2: Clip & Transition edit bar
-        edit_row = QtWidgets.QHBoxLayout()
+        self._splitter.addWidget(self.preview_lane)
+        self._splitter.addWidget(self.editor_lane)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 1)
+        root_layout.addWidget(self._splitter, stretch=1)
+
+        self._connect_lane_signals()
+
+    def _build_preview_actions(self) -> None:
+        actions = self.preview_lane.actions_layout
+        self._preview_split_btn = QtWidgets.QPushButton("Split")
+        self._preview_split_btn.setToolTip("Split Preview clip at playhead (S)")
+        self._preview_split_btn.clicked.connect(self._on_preview_split_clicked)
+        actions.addWidget(self._preview_split_btn)
+
+        self._preview_delete_btn = QtWidgets.QPushButton("Delete")
+        self._preview_delete_btn.setToolTip("Delete selected Preview segment")
+        self._preview_delete_btn.clicked.connect(self._on_preview_delete_clicked)
+        actions.addWidget(self._preview_delete_btn)
+
+        self._preview_reset_btn = QtWidgets.QPushButton("Reset")
+        self._preview_reset_btn.setToolTip("Restore full uncut source media in Preview")
+        self._preview_reset_btn.clicked.connect(
+            lambda _c=False: self.preview_reset_requested.emit()
+        )
+        actions.addWidget(self._preview_reset_btn)
+
+        self._preview_send_btn = QtWidgets.QPushButton("→ Send to Editor")
+        self._preview_send_btn.setToolTip(
+            "Append selected Preview segment to Editor (or drag clip directly down)"
+        )
+        self._preview_send_btn.clicked.connect(self._on_preview_send_clicked)
+        actions.addWidget(self._preview_send_btn)
+
+        self._preview_clear_btn = QtWidgets.QPushButton("Clear")
+        self._preview_clear_btn.setToolTip("Unload Preview lane")
+        self._preview_clear_btn.clicked.connect(
+            lambda _c=False: self.preview_clear_requested.emit()
+        )
+        actions.addWidget(self._preview_clear_btn)
+        self._sync_preview_controls()
+
+    def _build_editor_actions(self) -> None:
+        actions = self.editor_lane.actions_layout
         split_btn = QtWidgets.QPushButton("Split")
-        split_btn.clicked.connect(self._on_split_clicked)
-        edit_row.addWidget(split_btn)
+        split_btn.setToolTip("Split selected Editor clip at playhead (S)")
+        split_btn.clicked.connect(self._on_editor_split_clicked)
+        actions.addWidget(split_btn)
 
         copy_btn = QtWidgets.QPushButton("Copy")
-        copy_btn.clicked.connect(self._on_copy_clicked)
-        edit_row.addWidget(copy_btn)
+        copy_btn.clicked.connect(self._on_editor_copy_clicked)
+        actions.addWidget(copy_btn)
 
         paste_btn = QtWidgets.QPushButton("Paste")
         paste_btn.clicked.connect(
-            lambda _c=False: self.clip_paste_requested.emit(self._playhead_frame)
+            lambda _c=False: self.clip_paste_requested.emit(
+                self._playhead_by_target["editor"]
+            )
         )
-        edit_row.addWidget(paste_btn)
+        actions.addWidget(paste_btn)
 
-        pack_btn = QtWidgets.QPushButton("Dock / Close Gaps")
-        pack_btn.setToolTip("Snap all clips flush end-to-end starting at frame 0")
+        pack_btn = QtWidgets.QPushButton("Dock")
+        pack_btn.setToolTip(
+            "Snap all Editor clips flush end-to-end starting at frame 0"
+        )
         pack_btn.clicked.connect(lambda _c=False: self.pack_clips_requested.emit())
-        edit_row.addWidget(pack_btn)
+        actions.addWidget(pack_btn)
 
         trans_btn = QtWidgets.QToolButton()
-        trans_btn.setText("Transition ▾")
+        trans_btn.setText("Transition")
         trans_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         trans_menu = QtWidgets.QMenu(trans_btn)
-        for label, kind, dur in (
-            ("Fade In (15f)", "fade_in", 15),
-            ("Fade Out (15f)", "fade_out", 15),
-            ("Fade to Black (20f)", "fade_to_black", 20),
-            ("Crossfade (20f)", "crossfade", 20),
-        ):
+        for label, kind, dur in TRANSITION_MENU_PRESETS:
             trans_menu.addAction(
                 label,
-                lambda _c=False, k=kind, d=dur: self._on_transition_selected(k, d),
+                partial(self._on_transition_selected, kind, dur),
             )
         trans_menu.addSeparator()
         trans_menu.addAction("Clear Clip Transitions", self._on_clear_transitions)
         trans_btn.setMenu(trans_menu)
-        edit_row.addWidget(trans_btn)
+        actions.addWidget(trans_btn)
 
-        self._remove_trans_btn = QtWidgets.QPushButton("Remove Transition")
+        self._remove_trans_btn = QtWidgets.QPushButton("Remove Trans.")
         self._remove_trans_btn.clicked.connect(self._on_remove_selected_transition)
         self._remove_trans_btn.hide()
-        edit_row.addWidget(self._remove_trans_btn)
+        actions.addWidget(self._remove_trans_btn)
 
         delete_btn = QtWidgets.QPushButton("Delete")
-        delete_btn.clicked.connect(self._on_delete_clicked)
-        edit_row.addWidget(delete_btn)
+        delete_btn.clicked.connect(self._on_editor_delete_clicked)
+        actions.addWidget(delete_btn)
 
-        edit_row.addStretch(1)
+        self._mute_clip_btn = QtWidgets.QToolButton()
+        self._mute_clip_btn.setCheckable(True)
+        self._mute_clip_btn.setProperty("role", "danger_toggle")
+        self._mute_clip_btn.setText("🔇 Mute Clip")
+        self._mute_clip_btn.setEnabled(False)
+        self._mute_clip_btn.setToolTip(
+            "Select a video clip to mute/unmute its audio (affects playback and export)"
+        )
+        self._mute_clip_btn.clicked.connect(self._on_editor_mute_clip_clicked)
+        actions.addWidget(self._mute_clip_btn)
+
         self._duration_label = QtWidgets.QLabel("Duration:")
-        edit_row.addWidget(self._duration_label)
+        actions.addWidget(self._duration_label)
+
         self._duration_spin = QtWidgets.QSpinBox()
         self._duration_spin.setRange(1, 1_000_000)
         self._duration_spin.setSuffix(" f")
+        self._duration_spin.setProperty("role", "mono")
         self._duration_spin.setEnabled(False)
+        self._duration_spin.setToolTip("Duration in frames — edit to resize")
+        self._duration_spin.valueChanged.connect(
+            lambda _v: self._fit_duration_widgets()
+        )
         self._duration_spin.editingFinished.connect(self._on_duration_edited)
-        edit_row.addWidget(self._duration_spin)
+        actions.addWidget(self._duration_spin)
 
-        self._duration_sec_label = QtWidgets.QLabel("0.0s")
-        self._duration_sec_label.setProperty("role", "muted")
-        edit_row.addWidget(self._duration_sec_label)
-        root_layout.addLayout(edit_row)
+        self._duration_time_edit = QtWidgets.QTimeEdit()
+        self._duration_time_edit.setDisplayFormat("HH:mm:ss")
+        self._duration_time_edit.setTimeRange(
+            QtCore.QTime(0, 0, 0), QtCore.QTime(23, 59, 59)
+        )
+        self._duration_time_edit.setProperty("role", "mono")
+        self._duration_time_edit.setEnabled(False)
+        self._duration_time_edit.setToolTip(
+            "Duration in HH:MM:SS — edit hours, minutes, or seconds"
+        )
+        self._duration_time_edit.editingFinished.connect(self._on_duration_time_edited)
+        actions.addWidget(self._duration_time_edit)
+        self._fit_duration_widgets()
 
-        # Row 3: Scrollable NLE canvas (fits window width at 1.0x with no scrollbar)
-        self._scroll_area = QtWidgets.QScrollArea()
-        self._scroll_area.setWidgetResizable(True)
-        self._scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        self._scroll_area.setVerticalScrollBarPolicy(
-            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self._scroll_area.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-        self._scroll_area.viewport().installEventFilter(self)
-        self._scroll_area.horizontalScrollBar().valueChanged.connect(
-            self._on_horizontal_scroll
-        )
-
-        self.canvas.set_visible_x_provider(self._visible_canvas_x_bounds)
-        self.canvas.playhead_scrubbed.connect(self._on_canvas_scrubbed)
-        self.canvas.clip_selected.connect(self._on_clip_selected)
-        self.canvas.transition_selected.connect(self._on_transition_object_selected)
-        self.canvas.clips_layout_changed.connect(self.clips_layout_changed.emit)
-        self.canvas.clip_split_requested.connect(self.clip_split_requested.emit)
-        self.canvas.clip_copy_requested.connect(self.clip_copy_requested.emit)
-        self.canvas.clip_duplicate_requested.connect(self.clip_duplicate_requested.emit)
-        self.canvas.clip_paste_requested.connect(self.clip_paste_requested.emit)
-        self.canvas.clip_mute_toggled.connect(self.clip_mute_toggled.emit)
-        self.canvas.clip_reveal_requested.connect(self.clip_reveal_requested.emit)
-        self.canvas.clip_deleted.connect(self.clip_deleted.emit)
-        self.canvas.transition_requested.connect(self.transition_requested.emit)
-        self.canvas.transition_updated.connect(self.transition_updated.emit)
-        self.canvas.transition_deleted.connect(self.transition_deleted.emit)
-        self.canvas.transitions_clear_requested.connect(
-            self.transitions_clear_requested.emit
-        )
-        self.canvas.asset_dropped_at_frame.connect(self.asset_dropped_at_frame.emit)
-        self.canvas.clear_stale_thumbnails_requested.connect(
+    def _connect_lane_signals(self) -> None:
+        # Preview lane
+        self.preview_lane.activated.connect(lambda: self._request_target("preview"))
+        self.preview_lane.playhead_scrubbed.connect(self._on_preview_scrubbed)
+        self.preview_lane.clear_stale_thumbnails_requested.connect(
             self.clear_stale_thumbnails_requested.emit
         )
-        self.canvas.timeline_thumbnails_requested.connect(
+        self.preview_lane.timeline_thumbnails_requested.connect(
             self.timeline_thumbnails_requested.emit
         )
-        self.canvas.wheel_zoom_requested.connect(self._on_canvas_wheel_zoom)
-        self._scroll_area.setWidget(self.canvas)
-        root_layout.addWidget(self._scroll_area, stretch=1)
+        p_canvas = self.preview_lane.canvas
+        p_canvas.clip_selected.connect(lambda _cid: self._sync_preview_controls())
+        p_canvas.clip_split_requested.connect(self.preview_clip_split_requested.emit)
+        p_canvas.clip_edge_trimmed.connect(self.preview_clip_edge_trimmed.emit)
+        p_canvas.clip_deleted.connect(self.preview_clip_deleted.emit)
+        p_canvas.clip_mute_toggled.connect(self.preview_clip_mute_toggled.emit)
+        p_canvas.preview_send_to_editor_requested.connect(
+            self.preview_send_to_editor_requested.emit
+        )
+        p_canvas.preview_reset_requested.connect(self.preview_reset_requested.emit)
+        p_canvas.asset_dropped_at_frame.connect(
+            lambda aid, _f: self.preview_asset_dropped.emit(aid)
+        )
 
-    @property
-    def scroll_area(self) -> QtWidgets.QScrollArea:
-        return self._scroll_area
+        # Editor lane
+        self.editor_lane.activated.connect(lambda: self._request_target("editor"))
+        self.editor_lane.playhead_scrubbed.connect(self._on_editor_scrubbed)
+        self.editor_lane.clear_stale_thumbnails_requested.connect(
+            self.clear_stale_thumbnails_requested.emit
+        )
+        self.editor_lane.timeline_thumbnails_requested.connect(
+            self.timeline_thumbnails_requested.emit
+        )
+        e_canvas = self.editor_lane.canvas
+        e_canvas.clip_selected.connect(self._on_editor_clip_selected)
+        e_canvas.transition_selected.connect(self._on_transition_object_selected)
+        e_canvas.clips_layout_changed.connect(self.clips_layout_changed.emit)
+        e_canvas.clip_edge_trimmed.connect(self.clip_edge_trimmed.emit)
+        e_canvas.clip_split_requested.connect(self.clip_split_requested.emit)
+        e_canvas.clip_copy_requested.connect(self.clip_copy_requested.emit)
+        e_canvas.clip_duplicate_requested.connect(self.clip_duplicate_requested.emit)
+        e_canvas.clip_paste_requested.connect(self.clip_paste_requested.emit)
+        e_canvas.clip_mute_toggled.connect(self.clip_mute_toggled.emit)
+        e_canvas.clip_reveal_requested.connect(self.clip_reveal_requested.emit)
+        e_canvas.clip_deleted.connect(self.clip_deleted.emit)
+        e_canvas.transition_requested.connect(self.transition_requested.emit)
+        e_canvas.transition_updated.connect(self.transition_updated.emit)
+        e_canvas.transition_deleted.connect(self.transition_deleted.emit)
+        e_canvas.transitions_clear_requested.connect(
+            self.transitions_clear_requested.emit
+        )
+        e_canvas.asset_dropped_at_frame.connect(self.asset_dropped_at_frame.emit)
+        e_canvas.clip_segment_dropped_at_frame.connect(
+            self.clip_segment_dropped_at_frame.emit
+        )
 
-    @property
-    def zoom_multiplier(self) -> float:
-        return self._zoom_multiplier
+    # --- Public API & Dynamic Size-to-Fit -------------------------------------
 
-    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        if (
-            watched is self._scroll_area.viewport()
-            and event.type() == QtCore.QEvent.Type.Resize
-        ):
-            self._apply_zoom_geometry(anchor_mode="none")
-        return super().eventFilter(watched, event)
+    def ideal_content_height(self, available_width: int | None = None) -> int:
+        """Compute exact height needed to display transport bar and visible lane(s)."""
+        ref_w = available_width if available_width is not None else self.width()
+        inner_w = max(260, (ref_w if ref_w > 120 else 1100) - 12)
+        grip_h = self._fit_grip.height()
+        transport_h = self._transport_layout.heightForWidth(inner_w)
+        editor_h = self.editor_lane.ideal_height(inner_w)
+        if self.is_preview_expanded():
+            preview_h = self.preview_lane.ideal_height(inner_w)
+            lanes_h = preview_h + self._splitter.handleWidth() + editor_h
+        else:
+            lanes_h = editor_h
+        # Margins (2+4) + 2 spacings (4+4) + 4px breathing room.
+        return grip_h + transport_h + lanes_h + 18
 
-    def showEvent(self, event: QtGui.QShowEvent) -> None:
-        super().showEvent(event)
-        self._apply_zoom_geometry(anchor_mode="none")
+    def reset_splitter_sizes(self) -> None:
+        """Balance vertical splitter evenly according to each lane's ideal height."""
+        if self.is_preview_expanded():
+            ref_w = max(260, self.width() - 12)
+            self._splitter.setSizes(
+                [
+                    self.preview_lane.ideal_height(ref_w),
+                    self.editor_lane.ideal_height(ref_w),
+                ]
+            )
+
+    def sizeHint(self) -> QtCore.QSize:
+        return QtCore.QSize(600, self.ideal_content_height())
 
     def apply_theme_tokens(self, theme_tokens: ThemeTokens) -> None:
-        self.canvas.set_theme_tokens(theme_tokens)
+        self.preview_lane.apply_theme_tokens(theme_tokens)
+        self.editor_lane.apply_theme_tokens(theme_tokens)
+        self._fit_duration_widgets()
 
     def set_max_zoom_visible_frames(self, visible_frames: int) -> None:
-        """Update max-zoom density setting live and refresh zoom geometry."""
-        self._max_zoom_visible_frames = max(5, int(visible_frames))
-        self._apply_zoom_geometry(anchor_mode="playhead")
+        self.preview_lane.set_max_zoom_visible_frames(visible_frames)
+        self.editor_lane.set_max_zoom_visible_frames(visible_frames)
 
     def reset_zoom_to_fit(self) -> None:
-        """Reset zoom slider to minimum level 1 (1.0x fit-to-window, zero scrollbars)."""
-        self._zoom_slider.blockSignals(True)
-        self._zoom_slider.setValue(0)
-        self._zoom_slider.blockSignals(False)
-        self._apply_zoom_geometry(anchor_mode="none")
-        self._scroll_area.horizontalScrollBar().setValue(0)
+        self.editor_lane.reset_zoom_to_fit()
+        if self._preview_clips:
+            self.preview_lane.reset_zoom_to_fit()
+
+    def set_preview_expanded(self, expanded: bool) -> None:
+        is_expanded = bool(expanded)
+        was_expanded = self.is_preview_expanded()
+        self.preview_lane.setVisible(is_expanded)
+        self._toggle_preview_btn.blockSignals(True)
+        self._toggle_preview_btn.setChecked(is_expanded)
+        self._toggle_preview_btn.setText("▾ Preview" if is_expanded else "▸ Preview")
+        self._toggle_preview_btn.blockSignals(False)
+        if was_expanded != is_expanded:
+            self.preview_visibility_changed.emit(is_expanded)
+
+    def is_preview_expanded(self) -> bool:
+        return not self.preview_lane.isHidden()
+
+    def set_active_target(self, target: TimelineTarget) -> None:
+        self._active_target = target
+        self._preview_target_btn.blockSignals(True)
+        self._editor_target_btn.blockSignals(True)
+        self._preview_target_btn.setChecked(target == "preview")
+        self._editor_target_btn.setChecked(target == "editor")
+        self._preview_target_btn.blockSignals(False)
+        self._editor_target_btn.blockSignals(False)
+        self.preview_lane.set_active(target == "preview")
+        self.editor_lane.set_active(target == "editor")
+        self._refresh_transport_readouts()
 
     def set_playing_state(self, is_playing: bool) -> None:
         self._play_btn.blockSignals(True)
         self._play_btn.setChecked(is_playing)
         self._play_btn.setText("⏸ Pause" if is_playing else "▶ Play")
         self._play_btn.blockSignals(False)
-        self.canvas.set_playback_active(is_playing)
+        self.preview_lane.set_playback_active(is_playing)
+        self.editor_lane.set_playback_active(is_playing)
 
-    def set_playhead_frame(self, frame_index: int) -> None:
-        self._playhead_frame = max(0, int(frame_index))
-        self._timecode_label.setText(format_timecode(self._playhead_frame, self._fps))
-        self.canvas.set_playhead(self._playhead_frame)
-        self._auto_scroll_for_playhead()
+    def set_playhead_frame(self, target: str, frame_index: int) -> None:
+        lane_target: TimelineTarget = "preview" if target == "preview" else "editor"
+        clamped = max(0, int(frame_index))
+        self._playhead_by_target[lane_target] = clamped
+        if lane_target == "preview":
+            self.preview_lane.set_playhead_frame(clamped)
+        else:
+            self.editor_lane.set_playhead_frame(clamped)
+        if lane_target == self._active_target:
+            self._refresh_transport_readouts()
 
     def set_fps_metrics(
-        self, source_fps: float, measured_fps: float | None = None
+        self, target: str, source_fps: float, measured_fps: float | None = None
     ) -> None:
-        """Display source clip FPS and optional live measured playback FPS."""
+        lane_target: TimelineTarget = "preview" if target == "preview" else "editor"
         safe_src = max(1.0, float(source_fps))
+        seq_fps = self._sequence_fps_by_target.get(lane_target, 30.0)
         if measured_fps is not None and measured_fps > 0.0:
-            self._fps_label.setText(f"{round(safe_src)}/{round(measured_fps)} fps")
-            self._fps_label.setToolTip(
-                f"Source: {safe_src:.2f} fps | Playing: {measured_fps:.1f} fps"
-            )
+            text = f"{round(safe_src)}/{round(measured_fps)} fps"
+            tip = f"Clip: {safe_src:.2f} fps | Playing: {measured_fps:.1f} fps"
         else:
             src_text = f"{safe_src:.2f}".rstrip("0").rstrip(".")
-            self._fps_label.setText(f"{src_text} fps")
-            self._fps_label.setToolTip(f"Timeline rate: {safe_src:.2f} fps")
+            text = f"{src_text} fps"
+            if abs(safe_src - seq_fps) > 0.05:
+                tip = f"Clip: {safe_src:.2f} fps | Sequence: {seq_fps:.2f} fps"
+            else:
+                tip = f"Timeline rate: {safe_src:.2f} fps"
+        self._fps_display_by_target[lane_target] = (text, tip)
+        if lane_target == self._active_target:
+            self._fps_label.setText(text)
+            self._fps_label.setToolTip(tip)
+
+    def set_preview_data(
+        self,
+        asset: MediaAsset | None,
+        clips: Sequence[TimelineClip],
+        frames_per_second: float,
+        *,
+        reset_zoom: bool = False,
+    ) -> None:
+        self._preview_asset = asset
+        self._preview_clips = list(clips)
+        safe_fps = max(1.0, float(frames_per_second))
+        self._sequence_fps_by_target["preview"] = safe_fps
+        assets = [asset] if asset is not None else []
+        self.preview_lane.set_lane_data(
+            clips=self._preview_clips,
+            assets=assets,
+            frames_per_second=safe_fps,
+            reset_zoom=reset_zoom,
+        )
+        if asset is None:
+            self.preview_lane.set_summary("Empty")
+        else:
+            fps_txt = f"{safe_fps:.2f}".rstrip("0").rstrip(".")
+            self.preview_lane.set_summary(
+                f"{Path(asset.file_path).name} · {asset.width}x{asset.height} · "
+                f"{fps_txt} fps · {len(self._preview_clips)} seg"
+            )
+        if not self._play_btn.isChecked():
+            self.set_fps_metrics("preview", safe_fps, None)
+        self._sync_preview_controls()
+        if self._active_target == "preview":
+            self._refresh_transport_readouts()
 
     def set_timeline_data(
         self,
@@ -317,175 +735,100 @@ class TimelinePanel(QtWidgets.QWidget):
         frames_per_second: float,
         transitions: Sequence[TimelineTransition] = (),
     ) -> None:
-        self._fps = max(1.0, float(frames_per_second))
-        self._clips = list(clips)
+        sequence_fps = max(1.0, float(frames_per_second))
+        self._editor_clips = list(clips)
+        self._editor_assets_by_id = {asset.id: asset for asset in assets}
         self._transitions = list(transitions)
+        self._sequence_fps_by_target["editor"] = sequence_fps
         if self._selected_transition is not None:
             self._selected_transition = next(
                 (t for t in self._transitions if t.id == self._selected_transition.id),
                 None,
             )
-        self.canvas.set_data(clips, transitions, assets, self._fps)
-        if not self._play_btn.isChecked():
-            self.set_fps_metrics(self._fps, None)
-
-        has_clips_now = bool(self._clips)
-        if has_clips_now and not self._had_clips:
-            self._had_clips = True
-            self.reset_zoom_to_fit()
+        self.editor_lane.set_lane_data(
+            clips=self._editor_clips,
+            assets=assets,
+            frames_per_second=sequence_fps,
+            transitions=self._transitions,
+        )
+        if self._editor_clips:
+            real_sec = compute_timeline_duration_seconds(
+                self._editor_clips, self._editor_assets_by_id, sequence_fps
+            )
+            dur_hms = format_duration_hms(real_sec)
+            fps_summary = collect_timeline_video_fps_summary(
+                self._editor_clips, self._editor_assets_by_id
+            )
+            if fps_summary is not None and (fps_summary[1] - fps_summary[0]) > 0.05:
+                min_txt = f"{fps_summary[0]:.2f}".rstrip("0").rstrip(".")
+                max_txt = f"{fps_summary[1]:.2f}".rstrip("0").rstrip(".")
+                out_txt = f"{sequence_fps:.2f}".rstrip("0").rstrip(".")
+                self.editor_lane.set_summary(
+                    f"{len(self._editor_clips)} clip(s) · {dur_hms} · "
+                    f"Mixed {min_txt}-{max_txt} fps (Out: {out_txt} fps)"
+                )
+                self.editor_lane.set_warning_badge(
+                    f"⚠ Mixed FPS ({min_txt}-{max_txt})",
+                    "This sequence mixes multiple video frame rates. Exporting as "
+                    "Variable FPS (VFR) preserves native clip rates, but can cause "
+                    "stutter, seeking glitches, or A/V desync in some players and "
+                    "editors. Constant Frame Rate (CFR) in Export settings is "
+                    "recommended.",
+                )
+            else:
+                fps_txt = f"{sequence_fps:.2f}".rstrip("0").rstrip(".")
+                self.editor_lane.set_summary(
+                    f"{len(self._editor_clips)} clip(s) · {dur_hms} · {fps_txt} fps"
+                )
+                self.editor_lane.set_warning_badge("")
         else:
-            self._had_clips = has_clips_now
-            self._apply_zoom_geometry(anchor_mode="none")
-        self._sync_selection_controls()
+            self.editor_lane.set_summary("Empty")
+            self.editor_lane.set_warning_badge("")
+        if not self._play_btn.isChecked():
+            selected_clip = self.editor_lane.selected_clip()
+            if selected_clip is not None:
+                display_fps = resolve_clip_fps(
+                    selected_clip, self._editor_assets_by_id, sequence_fps
+                )
+            else:
+                display_fps = resolve_effective_fps(
+                    self._editor_clips,
+                    self._editor_assets_by_id,
+                    self._playhead_by_target["editor"],
+                    sequence_fps,
+                )
+            self.set_fps_metrics("editor", display_fps, None)
+        self._sync_editor_selection_controls()
+        if self._active_target == "editor":
+            self._refresh_transport_readouts()
 
     def store_thumbnail(
         self, asset_id: str, frame_index: int, jpeg_bytes: bytes
     ) -> None:
-        self.canvas.store_thumbnail_bytes(asset_id, frame_index, jpeg_bytes)
+        self.preview_lane.store_thumbnail(asset_id, frame_index, jpeg_bytes)
+        self.editor_lane.store_thumbnail(asset_id, frame_index, jpeg_bytes)
 
-    # --- Viewport-Fit Exponential Zoom Math -----------------------------------
+    # --- Internal Handlers ----------------------------------------------------
 
-    def _viewport_width(self) -> int:
-        return max(100, int(self._scroll_area.viewport().width()))
+    def _request_target(self, target: TimelineTarget) -> None:
+        if target != self._active_target:
+            self.active_target_changed.emit(target)
 
-    def _visible_canvas_x_bounds(self) -> tuple[int, int]:
-        scroll_x = int(self._scroll_area.horizontalScrollBar().value())
-        vp_w = self._viewport_width()
-        return scroll_x, scroll_x + vp_w
+    def _on_toggle_preview_lane(self, expanded: bool) -> None:
+        self.preview_lane.setVisible(expanded)
+        self._toggle_preview_btn.setText("▾ Preview" if expanded else "▸ Preview")
+        self.preview_visibility_changed.emit(expanded)
 
-    def _recompute_max_zoom(self, total_frames: int, viewport_width: int) -> float:
-        if total_frames <= 1:
-            return 1.0
-        by_visible_frames = max(
-            1.0, total_frames / float(max(5, self._max_zoom_visible_frames))
+    def _refresh_transport_readouts(self) -> None:
+        target = self._active_target
+        frame = self._playhead_by_target.get(target, 0)
+        fps = self._sequence_fps_by_target.get(target, 30.0)
+        self._timecode_label.setText(format_timecode(frame, fps))
+        fps_text, fps_tip = self._fps_display_by_target.get(
+            target, ("30 fps", "Timeline rate: 30.00 fps")
         )
-        max_canvas_w = min(
-            _QT_MAX_WIDGET_WIDTH,
-            max(viewport_width, int(round(total_frames * _MAX_PIXELS_PER_FRAME))),
-        )
-        by_ppf = max(1.0, max_canvas_w / float(max(1, viewport_width)))
-        return max(1.0, min(by_visible_frames, by_ppf))
-
-    def _apply_zoom_geometry(self, *, anchor_mode: str = "none") -> None:
-        vp_w = self._viewport_width()
-        has_clips = bool(self._clips)
-        total_frames = max(1, total_timeline_frames(self._clips)) if has_clips else 100
-        self._max_zoom = (
-            self._recompute_max_zoom(total_frames, vp_w) if has_clips else 1.0
-        )
-
-        slider_val = int(self._zoom_slider.value())
-        if slider_val <= 0 or self._max_zoom <= 1.0001:
-            multiplier = 1.0
-        else:
-            multiplier = self._max_zoom ** (slider_val / float(_ZOOM_SLIDER_MAX))
-
-        self._zoom_multiplier = multiplier
-        self._zoom_label.setText(f"{multiplier:.1f}x")
-
-        if multiplier <= 1.0001:
-            canvas_width = vp_w
-            self.canvas.set_viewport_scale(
-                pixels_per_frame=canvas_width / float(total_frames),
-                canvas_width=0,
-            )
-            self._scroll_area.horizontalScrollBar().setValue(0)
-            return
-
-        canvas_width = min(
-            _QT_MAX_WIDGET_WIDTH, max(vp_w + 1, int(round(vp_w * multiplier)))
-        )
-        self.canvas.set_viewport_scale(
-            pixels_per_frame=canvas_width / float(total_frames),
-            canvas_width=canvas_width,
-        )
-
-        if anchor_mode == "playhead":
-            head_x = self.canvas.frame_to_x(self._playhead_frame)
-            target_scroll = max(0, int(round(head_x - (vp_w * 0.5))))
-            self._scroll_area.horizontalScrollBar().setValue(target_scroll)
-
-    def _on_zoom_slider_changed(self, _value: int) -> None:
-        if self._suppress_slider_anchor:
-            return
-        self._apply_zoom_geometry(anchor_mode="playhead")
-
-    def _on_canvas_wheel_zoom(self, steps: int, anchor_canvas_x: float) -> None:
-        """Zoom smoothly on ``Ctrl+Wheel`` keeping the frame under cursor pinned."""
-        scrollbar = self._scroll_area.horizontalScrollBar()
-        anchor_frame = self.canvas.x_to_frame(anchor_canvas_x)
-        cursor_vp_x = anchor_canvas_x - float(scrollbar.value())
-
-        next_slider = max(
-            0, min(_ZOOM_SLIDER_MAX, self._zoom_slider.value() + steps * _WHEEL_SLIDER_STEP)
-        )
-        if next_slider == self._zoom_slider.value():
-            return
-
-        self._suppress_slider_anchor = True
-        try:
-            self._zoom_slider.setValue(next_slider)
-            self._apply_zoom_geometry(anchor_mode="none")
-        finally:
-            self._suppress_slider_anchor = False
-
-        if self._zoom_multiplier > 1.0001:
-            new_anchor_x = float(self.canvas.frame_to_x(anchor_frame))
-            scrollbar.setValue(max(0, int(round(new_anchor_x - cursor_vp_x))))
-        else:
-            scrollbar.setValue(0)
-
-    def _on_horizontal_scroll(self, _value: int) -> None:
-        self.canvas.schedule_thumbnail_refresh()
-
-    def _auto_scroll_for_playhead(self) -> None:
-        """Page-scroll when zoomed in and playhead moves outside the viewport."""
-        vp_w = self._viewport_width()
-        if self._zoom_multiplier <= 1.0001 or self.canvas.width() <= vp_w + 1:
-            return
-        scrollbar = self._scroll_area.horizontalScrollBar()
-        scroll_x = int(scrollbar.value())
-        head_x = self.canvas.frame_to_x(self._playhead_frame)
-        margin = 16
-        if head_x > scroll_x + vp_w - margin:
-            scrollbar.setValue(max(0, head_x - margin))
-        elif head_x < scroll_x + margin:
-            scrollbar.setValue(max(0, head_x - vp_w + margin))
-
-    # --- Clip & Transition Selection Controls ---------------------------------
-
-    def _selected_clip(self) -> TimelineClip | None:
-        selected_id = self.canvas.selected_clip_id
-        return next((c for c in self._clips if c.id == selected_id), None)
-
-    def _sync_selection_controls(self) -> None:
-        """Show either the selected transition editor or the selected clip duration."""
-        if self._selected_transition is not None:
-            trans = self._selected_transition
-            self._remove_trans_btn.show()
-            self._duration_label.setText(f"Transition ({trans.kind}):")
-            self._duration_spin.setEnabled(True)
-            self._duration_spin.blockSignals(True)
-            self._duration_spin.setValue(trans.duration_frames)
-            self._duration_spin.blockSignals(False)
-            self._duration_sec_label.setText(
-                f"{frames_to_seconds(trans.duration_frames, self._fps):.2f}s"
-            )
-            return
-
-        self._remove_trans_btn.hide()
-        self._duration_label.setText("Duration:")
-        clip = self._selected_clip()
-        self._duration_spin.setEnabled(clip is not None)
-        if clip is None:
-            self._duration_sec_label.setText("0.0s")
-            return
-        self._duration_spin.blockSignals(True)
-        self._duration_spin.setValue(clip.duration_frames)
-        self._duration_spin.blockSignals(False)
-        self._duration_sec_label.setText(
-            f"{frames_to_seconds(clip.duration_frames, self._fps):.1f}s"
-        )
+        self._fps_label.setText(fps_text)
+        self._fps_label.setToolTip(fps_tip)
 
     def _on_play_toggled(self, playing: bool) -> None:
         self._play_btn.setText("⏸ Pause" if playing else "▶ Play")
@@ -493,26 +836,195 @@ class TimelinePanel(QtWidgets.QWidget):
 
     def _on_audio_toggled(self, muted: bool) -> None:
         self._audio_btn.setText("Audio Muted" if muted else "Audio On")
+        self._volume_btn.set_muted_visual(muted)
         self.audio_mute_toggled.emit(muted)
 
-    def _on_canvas_scrubbed(self, frame_index: int) -> None:
-        self._playhead_frame = frame_index
-        self._timecode_label.setText(format_timecode(frame_index, self._fps))
+    def _on_audio_volume_changed(self, percent: int) -> None:
+        if percent > 0 and self._audio_btn.isChecked():
+            self._audio_btn.setChecked(False)
+        self.audio_volume_changed.emit(percent / 100.0)
+
+    def _on_preview_scrubbed(self, frame_index: int) -> None:
+        self._playhead_by_target["preview"] = frame_index
+        if self._active_target == "preview":
+            self._refresh_transport_readouts()
+        self.preview_playhead_changed.emit(frame_index)
+
+    def _on_editor_scrubbed(self, frame_index: int) -> None:
+        self._playhead_by_target["editor"] = frame_index
+        if not self._play_btn.isChecked():
+            playhead_fps = resolve_effective_fps(
+                self._editor_clips,
+                self._editor_assets_by_id,
+                frame_index,
+                self._sequence_fps_by_target["editor"],
+            )
+            self.set_fps_metrics("editor", playhead_fps, None)
+        if self._active_target == "editor":
+            self._refresh_transport_readouts()
         self.playhead_changed.emit(frame_index)
 
-    def _on_clip_selected(self, _clip_id: str) -> None:
+    def _active_preview_clip(self) -> TimelineClip | None:
+        selected = self.preview_lane.selected_clip()
+        if selected is not None:
+            return selected
+        return resolve_clip_at_frame(
+            self._preview_clips, self._playhead_by_target["preview"]
+        )
+
+    def _active_duration_fps(self) -> float:
+        editor_fps = self._sequence_fps_by_target["editor"]
+        if self._selected_transition is None:
+            clip = self.editor_lane.selected_clip()
+            if clip is not None:
+                return resolve_clip_fps(clip, self._editor_assets_by_id, editor_fps)
+        return editor_fps
+
+    def _fit_duration_widgets(self) -> None:
+        fit_spinbox_to_text(
+            self._duration_spin,
+            f"{self._duration_spin.value()} f",
+            min_sample="00000 f",
+        )
+        fit_spinbox_to_text(
+            self._duration_time_edit,
+            "00:00:00",
+            min_sample="00:00:00",
+        )
+
+    def _sync_preview_controls(self) -> None:
+        has_asset = self._preview_asset is not None
+        has_clips = bool(self._preview_clips)
+        self._preview_split_btn.setEnabled(has_clips)
+        self._preview_delete_btn.setEnabled(has_clips)
+        self._preview_send_btn.setEnabled(has_clips)
+        self._preview_reset_btn.setEnabled(has_asset)
+        self._preview_clear_btn.setEnabled(has_asset)
+
+    def _set_duration_controls_values(
+        self, duration_frames: int, duration_fps: float
+    ) -> None:
+        dur_sec = frames_to_seconds(duration_frames, duration_fps)
+        clamped_secs = min(86399, max(0, int(round(dur_sec))))
+        qtime = QtCore.QTime(0, 0, 0).addSecs(clamped_secs)
+        self._last_synced_duration_time = qtime
+
+        self._duration_spin.blockSignals(True)
+        self._duration_spin.setValue(max(1, int(duration_frames)))
+        self._duration_spin.blockSignals(False)
+
+        self._duration_time_edit.blockSignals(True)
+        self._duration_time_edit.setTime(qtime)
+        self._duration_time_edit.blockSignals(False)
+        self._duration_time_edit.setToolTip(
+            f"Duration: {format_duration_hms(dur_sec)} "
+            f"({dur_sec:.2f}s @ {duration_fps:.2f} fps) — edit to resize"
+        )
+        self._fit_duration_widgets()
+
+    def _sync_editor_selection_controls(self) -> None:
+        dur_fps = self._active_duration_fps()
+        if self._selected_transition is not None:
+            trans = self._selected_transition
+            self._remove_trans_btn.show()
+            self._sync_mute_clip_button(None)
+            self._duration_label.setText(f"Trans ({trans.kind}):")
+            self._duration_spin.setEnabled(True)
+            self._duration_time_edit.setEnabled(True)
+            self._set_duration_controls_values(trans.duration_frames, dur_fps)
+            return
+
+        self._remove_trans_btn.hide()
+        self._duration_label.setText("Duration:")
+        clip = self.editor_lane.selected_clip()
+        self._sync_mute_clip_button(clip)
+        has_clip = clip is not None
+        self._duration_spin.setEnabled(has_clip)
+        self._duration_time_edit.setEnabled(has_clip)
+        if clip is None:
+            self._last_synced_duration_time = QtCore.QTime(0, 0, 0)
+            self._duration_time_edit.blockSignals(True)
+            self._duration_time_edit.setTime(self._last_synced_duration_time)
+            self._duration_time_edit.blockSignals(False)
+            self._duration_time_edit.setToolTip(
+                "Duration in HH:MM:SS — select a clip to edit"
+            )
+            self._fit_duration_widgets()
+            return
+        self._set_duration_controls_values(clip.duration_frames, dur_fps)
+
+    def _sync_mute_clip_button(self, clip: TimelineClip | None) -> None:
+        self._mute_clip_btn.blockSignals(True)
+        if clip is None:
+            self._mute_clip_btn.setEnabled(False)
+            self._mute_clip_btn.setChecked(False)
+            self._mute_clip_btn.setText("🔇 Mute Clip")
+            self._mute_clip_btn.setToolTip(
+                "Select a video clip to mute/unmute its audio (affects playback and export)"
+            )
+        else:
+            asset = self._editor_assets_by_id.get(clip.asset_id)
+            is_image = asset is not None and asset.kind == "image"
+            self._mute_clip_btn.setEnabled(not is_image)
+            self._mute_clip_btn.setChecked(bool(clip.muted) and not is_image)
+            if is_image:
+                self._mute_clip_btn.setText("🔇 Mute Clip")
+                self._mute_clip_btn.setToolTip("Still images have no audio track")
+            elif clip.muted:
+                self._mute_clip_btn.setText("🔇 Muted")
+                self._mute_clip_btn.setToolTip(
+                    "Selected clip audio is muted (excluded from both playback and export) — click to unmute"
+                )
+            else:
+                self._mute_clip_btn.setText("🔇 Mute Clip")
+                self._mute_clip_btn.setToolTip(
+                    "Mute selected clip audio (excludes clip audio from both playback and export)"
+                )
+        self._mute_clip_btn.blockSignals(False)
+
+    def _on_preview_split_clicked(self) -> None:
+        playhead = self._playhead_by_target["preview"]
+        clip = resolve_clip_at_frame(self._preview_clips, playhead)
+        if clip is not None:
+            self.preview_clip_split_requested.emit(clip.id, playhead)
+
+    def _on_preview_delete_clicked(self) -> None:
+        clip = self._active_preview_clip()
+        if clip is not None:
+            self.preview_clip_deleted.emit(clip.id)
+
+    def _on_preview_send_clicked(self) -> None:
+        clip = self._active_preview_clip()
+        if clip is not None:
+            self.preview_send_to_editor_requested.emit(clip.id, "end")
+
+    def _on_editor_clip_selected(self, _clip_id: str) -> None:
         self._selected_transition = None
-        self._sync_selection_controls()
+        self._sync_editor_selection_controls()
+        if not self._play_btn.isChecked():
+            seq_fps = self._sequence_fps_by_target["editor"]
+            clip = self.editor_lane.selected_clip()
+            clip_fps = (
+                resolve_clip_fps(clip, self._editor_assets_by_id, seq_fps)
+                if clip is not None
+                else resolve_effective_fps(
+                    self._editor_clips,
+                    self._editor_assets_by_id,
+                    self._playhead_by_target["editor"],
+                    seq_fps,
+                )
+            )
+            self.set_fps_metrics("editor", clip_fps, None)
 
     def _on_transition_object_selected(self, transition: object) -> None:
         self._selected_transition = (
             transition if isinstance(transition, TimelineTransition) else None
         )
-        self._sync_selection_controls()
+        self._sync_editor_selection_controls()
 
     def _on_duration_edited(self) -> None:
-        new_duration = max(2, int(self._duration_spin.value()))
         if self._selected_transition is not None:
+            new_duration = max(2, int(self._duration_spin.value()))
             if new_duration != self._selected_transition.duration_frames:
                 self.transition_updated.emit(
                     self._selected_transition.model_copy(
@@ -520,40 +1032,80 @@ class TimelinePanel(QtWidgets.QWidget):
                     )
                 )
             return
-        clip = self._selected_clip()
+        clip = self.editor_lane.selected_clip()
+        new_duration = max(1, int(self._duration_spin.value()))
         if clip is not None and new_duration != clip.duration_frames:
             self.clip_updated.emit(
                 clip.model_copy(update={"duration_frames": new_duration})
             )
 
+    def _on_duration_time_edited(self) -> None:
+        edited_time = self._duration_time_edit.time()
+        # Avoid truncating sub-second frames when the user focuses & blurs without editing.
+        if edited_time == self._last_synced_duration_time:
+            return
+        total_seconds = (
+            (edited_time.hour() * 3600)
+            + (edited_time.minute() * 60)
+            + edited_time.second()
+        )
+        dur_fps = self._active_duration_fps()
+        if self._selected_transition is not None:
+            new_frames = max(2, seconds_to_frames(float(total_seconds), dur_fps))
+            if new_frames != self._selected_transition.duration_frames:
+                self.transition_updated.emit(
+                    self._selected_transition.model_copy(
+                        update={"duration_frames": new_frames}
+                    )
+                )
+            else:
+                self._sync_editor_selection_controls()
+            return
+
+        clip = self.editor_lane.selected_clip()
+        if clip is not None:
+            new_frames = max(1, seconds_to_frames(float(total_seconds), dur_fps))
+            if new_frames != clip.duration_frames:
+                self.clip_updated.emit(
+                    clip.model_copy(update={"duration_frames": new_frames})
+                )
+            else:
+                self._sync_editor_selection_controls()
+
     def _on_remove_selected_transition(self) -> None:
         if self._selected_transition is not None:
             self.transition_deleted.emit(self._selected_transition.id)
 
-    def _on_split_clicked(self) -> None:
-        clip = self._selected_clip()
+    def _on_editor_split_clicked(self) -> None:
+        playhead = self._playhead_by_target["editor"]
+        clip = resolve_clip_at_frame(self._editor_clips, playhead)
         if clip is not None:
-            self.clip_split_requested.emit(clip.id, self._playhead_frame)
+            self.clip_split_requested.emit(clip.id, playhead)
 
-    def _on_copy_clicked(self) -> None:
-        clip = self._selected_clip()
+    def _on_editor_copy_clicked(self) -> None:
+        clip = self.editor_lane.selected_clip()
         if clip is not None:
             self.clip_copy_requested.emit(clip.id)
 
-    def _on_delete_clicked(self) -> None:
+    def _on_editor_delete_clicked(self) -> None:
         if self._selected_transition is not None:
             self.transition_deleted.emit(self._selected_transition.id)
             return
-        clip = self._selected_clip()
+        clip = self.editor_lane.selected_clip()
         if clip is not None:
             self.clip_deleted.emit(clip.id)
 
+    def _on_editor_mute_clip_clicked(self) -> None:
+        clip = self.editor_lane.selected_clip()
+        if clip is not None:
+            self.clip_mute_toggled.emit(clip.id)
+
     def _on_transition_selected(self, kind: str, duration_frames: int) -> None:
-        clip = self._selected_clip()
+        clip = self.editor_lane.selected_clip()
         if clip is not None:
             self.transition_requested.emit(clip.id, kind, duration_frames)
 
     def _on_clear_transitions(self) -> None:
-        clip = self._selected_clip()
+        clip = self.editor_lane.selected_clip()
         if clip is not None:
             self.transitions_clear_requested.emit(clip.id)

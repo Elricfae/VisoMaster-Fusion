@@ -215,9 +215,8 @@ class RetinaFaceModule(BaseModule):
         if cached is not None:
             return cached
 
-        grid_coords = np.stack(
-            np.mgrid[:grid_height, :grid_width][::-1], axis=-1
-        ).astype(np.float32)
+        row_grid, col_grid = np.mgrid[:grid_height, :grid_width]
+        grid_coords = np.stack((col_grid, row_grid), axis=-1).astype(np.float32)
         centers = (grid_coords * float(stride)).reshape(-1, 2)
         tiled_centers = np.stack([centers] * _ANCHORS_PER_CELL, axis=1).reshape(-1, 2)
         self._anchor_cache[cache_key] = tiled_centers

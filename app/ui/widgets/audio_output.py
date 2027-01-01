@@ -62,10 +62,10 @@ def _open_audio_sink() -> tuple[Any, type]:
 
 def _block_to_bytes(block: np.ndarray, sample_type: type) -> bytes:
     """Serialize a ``(AUDIO_HOP, 2)`` float32 audio block to device sample bytes."""
+    clipped = np.clip(block, -1.0, 1.0)
     if sample_type is np.int16:
-        scaled = np.clip(block, -1.0, 1.0) * 32767.0
-        return scaled.astype(np.int16).tobytes()
-    return block.astype(np.float32, copy=False).tobytes()
+        return (clipped * 32767.0).astype(np.int16).tobytes()
+    return clipped.astype(np.float32, copy=False).tobytes()
 
 
 class TimelineAudioPlayer(QtCore.QObject):
@@ -80,7 +80,6 @@ class TimelineAudioPlayer(QtCore.QObject):
         self._active_path: str | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
-        self._direct_sink: Any = None
 
     @property
     def is_muted(self) -> bool:
@@ -92,8 +91,13 @@ class TimelineAudioPlayer(QtCore.QObject):
         """Return ``True`` while the live audio thread is active."""
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def volume(self) -> float:
+        """Return current playback monitoring gain in ``[0.0, 2.0]``."""
+        return self._volume
+
     def set_volume(self, volume: float) -> None:
-        """Set playback gain in ``[0.0, 2.0]``."""
+        """Set playback monitoring gain in ``[0.0, 2.0]`` (live, does not affect export)."""
         self._volume = max(0.0, min(2.0, float(volume)))
 
     def set_muted(self, muted: bool) -> None:
@@ -156,42 +160,6 @@ class TimelineAudioPlayer(QtCore.QObject):
             self.start_for_clip(clip_id, file_path, media_position_sec)
         self._clock.shown(media_position_sec, time.perf_counter())
 
-    def load_and_play_clip_async(
-        self, file_path: Path, start_seconds: float, duration_seconds: float
-    ) -> None:
-        """Compatibility helper starting clip playback at ``start_seconds``."""
-        if duration_seconds <= 0.0:
-            self.stop()
-            return
-        self.start_for_clip(str(file_path), file_path, start_seconds)
-
-    def play_pcm(self, pcm_bytes: bytes) -> None:
-        """Play a short raw 48 kHz stereo Int16 PCM buffer directly (for smoke tests)."""
-        self.stop()
-        if not pcm_bytes or self._muted:
-            return
-        try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
-
-            output_device = QMediaDevices.defaultAudioOutput()
-            if output_device.isNull():
-                return
-            fmt = QAudioFormat()
-            fmt.setSampleRate(AUDIO_RATE)
-            fmt.setChannelCount(AUDIO_CHANNELS)
-            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-            sink = QAudioSink(output_device, fmt, self)
-            sink.setVolume(self._volume)
-            io_dev = sink.start()
-            if io_dev is None:
-                sink.deleteLater()
-                return
-            self._direct_sink = sink
-            io_dev.write(pcm_bytes)
-        except Exception as exc:
-            logger.warning("Direct PCM playback unavailable: %s", exc)
-            self._release_direct_sink()
-
     def stop(self) -> None:
         """Stop live audio playback and join its background thread cleanly."""
         self._stop_event.set()
@@ -202,17 +170,6 @@ class TimelineAudioPlayer(QtCore.QObject):
         self._active_clip_id = None
         self._active_path = None
         self._clock.reset()
-        self._release_direct_sink()
-
-    def _release_direct_sink(self) -> None:
-        sink = self._direct_sink
-        self._direct_sink = None
-        if sink is not None:
-            try:
-                sink.stop()
-                sink.deleteLater()
-            except Exception:
-                pass
 
     def _play_loop(
         self, file_path: str, initial_position_sec: float, stop_evt: threading.Event
@@ -235,9 +192,11 @@ class TimelineAudioPlayer(QtCore.QObject):
 
             reader = open_sound_reader(file_path, initial_position_sec)
             stretcher = SoundStretcher(
-                lambda start, count: reader.fetch(start, count)
-                if reader is not None
-                else np.zeros((count, AUDIO_CHANNELS), dtype=np.float32)
+                lambda start, count: (
+                    reader.fetch(start, count)
+                    if reader is not None
+                    else np.zeros((count, AUDIO_CHANNELS), dtype=np.float32)
+                )
             )
 
             while not stop_evt.is_set():

@@ -85,6 +85,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.project_opened.connect(self._on_project_opened)
         self.settings_panel.settings_applied.connect(self.apply_app_settings)
         self._theme_manager.theme_changed.connect(self._on_theme_changed)
+        self.timeline_panel.fit_height_requested.connect(self.fit_timeline_dock_height)
+        self.timeline_panel.preview_visibility_changed.connect(
+            self._schedule_fit_timeline_dock
+        )
 
         self._build_menus_and_toolbar()
         self.open_project(initial_project_path)
@@ -213,10 +217,31 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda: self.playback.set_playing(not self.playback.clock.is_playing)
         )
 
+        preview_target_action = view_menu.addAction("Switch to Preview Timeline")
+        preview_target_action.setShortcut(QtGui.QKeySequence("Alt+1"))
+        preview_target_action.triggered.connect(
+            lambda _c=False: self.playback.set_active_target("preview")
+        )
+
+        editor_target_action = view_menu.addAction("Switch to Editor Timeline")
+        editor_target_action.setShortcut(QtGui.QKeySequence("Alt+2"))
+        editor_target_action.triggered.connect(
+            lambda _c=False: self.playback.set_active_target("editor")
+        )
+
         self._split_action = view_menu.addAction("Before / After Split")
         self._split_action.setCheckable(True)
         self._split_action.toggled.connect(self.viewport.set_split_compare)
         self.viewport.split_toggle_requested.connect(self._split_action.setChecked)
+
+        self._fit_view_action = view_menu.addAction("Fit View")
+        self._fit_view_action.setCheckable(True)
+        self._fit_view_action.setChecked(self.viewport.auto_fit_enabled)
+        self._fit_view_action.setToolTip(
+            "Automatically fit frame to viewport (deactivates when manually zooming)"
+        )
+        self._fit_view_action.toggled.connect(self.viewport.set_auto_fit)
+        self.viewport.auto_fit_changed.connect(self._on_viewport_auto_fit_changed)
 
         provider_menu = view_menu.addMenu("Execution Provider")
         provider_group = QtGui.QActionGroup(self)
@@ -238,8 +263,13 @@ class MainWindow(QtWidgets.QMainWindow):
             toolbar.setObjectName("toolbar_main")
             toolbar.addAction(self._split_action)
             toolbar.addAction(self._fullscreen_action)
-            toolbar.addAction("Fit View", self.viewport.fit_to_window)
+            toolbar.addAction(self._fit_view_action)
         self.statusBar().showMessage("Ready")
+
+    def _on_viewport_auto_fit_changed(self, enabled: bool) -> None:
+        self._fit_view_action.blockSignals(True)
+        self._fit_view_action.setChecked(bool(enabled))
+        self._fit_view_action.blockSignals(False)
 
     def open_project(self, project_path: Path) -> None:
         self.controller.open_project(project_path)
@@ -280,6 +310,71 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {get_app_version()} — {project_name}")
         if ui_layout_b64:
             self.restoreState(base64.b64decode(ui_layout_b64))
+        else:
+            self._schedule_fit_timeline_dock()
+
+    def _schedule_fit_timeline_dock(self, *_args: object) -> None:
+        QtCore.QTimer.singleShot(0, self.fit_timeline_dock_height)
+
+    def fit_timeline_dock_height(self) -> None:
+        """Resize the bottom Timeline dock (or fullscreen bottom drawer) to fit its lanes."""
+        if self.overlay_controller.is_active:
+            self.overlay_controller.refresh_layout()
+            return
+        if self._timeline_dock.isFloating() or self._timeline_dock.isHidden():
+            return
+
+        avail_w = max(
+            320,
+            (
+                self._timeline_dock.width()
+                if self._timeline_dock.width() > 200
+                else self.width()
+            )
+            - 4,
+        )
+        content_h = self.timeline_panel.ideal_content_height(avail_w)
+        chrome_h = (
+            max(24, self._timeline_dock.height() - self.timeline_panel.height())
+            if self._timeline_dock.isVisible() and self.timeline_panel.height() > 0
+            else 28
+        )
+        max_allowed = max(220, int(self.height() * 0.52))
+        target_h = max(140, min(max_allowed, content_h + chrome_h))
+        self.resizeDocks(
+            [self._timeline_dock], [target_h], QtCore.Qt.Orientation.Vertical
+        )
+        QtCore.QTimer.singleShot(0, self.timeline_panel.reset_splitter_sizes)
+
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
+        """Double-clicking the separator right above the Timeline dock fits its height."""
+        if (
+            event.button() == QtCore.Qt.MouseButton.LeftButton
+            and not self.overlay_controller.is_active
+            and self._timeline_dock.isVisible()
+            and not self._timeline_dock.isFloating()
+        ):
+            pos = event.position().toPoint()
+            dock_rect = self._timeline_dock.geometry()
+            if (
+                dock_rect.left() <= pos.x() <= dock_rect.right()
+                and abs(pos.y() - dock_rect.top()) <= 8
+            ):
+                self.fit_timeline_dock_height()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        """Prevent the bottom Timeline dock from crushing the central viewport on shrink."""
+        super().resizeEvent(event)
+        if (
+            not self.overlay_controller.is_active
+            and self._timeline_dock.isVisible()
+            and not self._timeline_dock.isFloating()
+            and self._timeline_dock.height() > max(260, int(self.height() * 0.58))
+        ):
+            self._schedule_fit_timeline_dock()
 
     def _on_theme_changed(self, theme_record: ThemeRecord) -> None:
         tokens = theme_record.tokens

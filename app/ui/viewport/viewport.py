@@ -28,6 +28,7 @@ class PreviewViewport(QtWidgets.QGraphicsView):
 
     fullscreen_toggle_requested = QtCore.Signal()
     split_toggle_requested = QtCore.Signal(bool)
+    auto_fit_changed = QtCore.Signal(bool)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -51,6 +52,7 @@ class PreviewViewport(QtWidgets.QGraphicsView):
         self._is_panning = False
         self._last_pan_pos = QtCore.QPoint()
         self._has_fit_once = False
+        self._auto_fit_enabled = True
         self._last_scene_size: tuple[int, int] | None = None
 
         self.setRenderHints(
@@ -73,10 +75,70 @@ class PreviewViewport(QtWidgets.QGraphicsView):
             QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents
         )
 
+        # Compact non-interactive corner badge indicating Preview vs Editor vs Recording.
+        self._source_badge = QtWidgets.QLabel(self)
+        self._source_badge.setProperty("role", "viewport_badge")
+        self._source_badge.setProperty("preview", False)
+        self._source_badge.setProperty("recording", False)
+        self._source_badge.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents
+        )
+        self._source_badge.hide()
+
+    @property
+    def auto_fit_enabled(self) -> bool:
+        """Return whether dynamic fit-to-viewport scaling is currently enabled."""
+        return self._auto_fit_enabled
+
+    def set_auto_fit(self, enabled: bool) -> None:
+        """Toggle dynamic fit-to-window mode, fitting immediately when enabled."""
+        flag = bool(enabled)
+        changed = flag != self._auto_fit_enabled
+        self._auto_fit_enabled = flag
+        if changed:
+            self.auto_fit_changed.emit(flag)
+        if flag:
+            self.fit_to_window()
+
+    def set_source_badge(
+        self,
+        text: str,
+        *,
+        is_preview: bool = False,
+        is_recording: bool = False,
+    ) -> None:
+        """Update the corner indicator pill showing Preview, Editor, or Recording state."""
+        self._source_badge.setText(text)
+        self._source_badge.setProperty("preview", bool(is_preview))
+        self._source_badge.setProperty("recording", bool(is_recording))
+        style = self._source_badge.style()
+        if style is not None:
+            style.unpolish(self._source_badge)
+            style.polish(self._source_badge)
+        self._source_badge.adjustSize()
+        self._source_badge.move(10, 10)
+        self._source_badge.setVisible(bool(text))
+        if text:
+            self._source_badge.raise_()
+
+    def clear_frame(self, empty_message: str | None = None) -> None:
+        """Clear displayed frame and show the centered empty-state hint."""
+        self._raw_frame_rgb = None
+        self._processed_frame_rgb = None
+        self._last_scene_size = None
+        self._has_fit_once = False
+        self._pixmap_item.setPixmap(QtGui.QPixmap())
+        if empty_message is not None:
+            self._empty_label.setText(empty_message)
+        self._empty_label.show()
+        self.viewport().update()
+
     def set_frames(
         self,
         raw_frame_rgb: np.ndarray | None,
         processed_frame_rgb: np.ndarray | None = None,
+        *,
+        refit_on_size_change: bool = False,
     ) -> None:
         """Update displayed raw and processed frames and refresh the viewport."""
         self._raw_frame_rgb = raw_frame_rgb
@@ -84,9 +146,12 @@ class PreviewViewport(QtWidgets.QGraphicsView):
             processed_frame_rgb if processed_frame_rgb is not None else raw_frame_rgb
         )
         self._empty_label.setVisible(self._processed_frame_rgb is None)
-        self._refresh_composed_pixmap()
+        size_changed = self._refresh_composed_pixmap()
 
-        if self._processed_frame_rgb is not None and not self._has_fit_once:
+        if self._processed_frame_rgb is not None and (
+            not self._has_fit_once
+            or (self._auto_fit_enabled and (size_changed or refit_on_size_change))
+        ):
             self.fit_to_window()
             self._has_fit_once = True
 
@@ -105,13 +170,19 @@ class PreviewViewport(QtWidgets.QGraphicsView):
         self.fitInView(self._pixmap_item, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
 
     def reset_zoom_100(self) -> None:
-        """Reset viewport magnification to 1:1 native pixels."""
+        """Reset viewport magnification to 1:1 native pixels and disable auto-fit."""
+        if self._auto_fit_enabled:
+            self.set_auto_fit(False)
         self.resetTransform()
 
     def _on_context_menu(self, point: QtCore.QPoint) -> None:
         """Show right-click actions relevant to the preview frame."""
         menu = QtWidgets.QMenu(self)
-        menu.addAction("Fit to Window", self.fit_to_window)
+        fit_action = menu.addAction("Fit View (Auto)")
+        if fit_action is not None:
+            fit_action.setCheckable(True)
+            fit_action.setChecked(self._auto_fit_enabled)
+            fit_action.toggled.connect(self.set_auto_fit)
         menu.addAction("Reset Zoom (100%)", self.reset_zoom_100)
         split_action = menu.addAction("Before / After Split")
         if split_action is not None:
@@ -120,7 +191,7 @@ class PreviewViewport(QtWidgets.QGraphicsView):
             split_action.toggled.connect(self.split_toggle_requested.emit)
         menu.addAction(
             "Toggle Fullscreen Overlay (F11)",
-            lambda _c=False: self.fullscreen_toggle_requested.emit(),
+            self.fullscreen_toggle_requested.emit,
         )
 
         pixmap = self._pixmap_item.pixmap()
@@ -144,11 +215,11 @@ class PreviewViewport(QtWidgets.QGraphicsView):
         if selected:
             pixmap.save(selected, "PNG")
 
-    def _refresh_composed_pixmap(self) -> None:
-        """Build the final displayed pixmap (applying vertical split if active)."""
+    def _refresh_composed_pixmap(self) -> bool:
+        """Build the final displayed pixmap; returns ``True`` if scene size changed."""
         if self._processed_frame_rgb is None:
             self._pixmap_item.setPixmap(QtGui.QPixmap())
-            return
+            return False
 
         display_rgb = self._processed_frame_rgb
         if (
@@ -170,20 +241,29 @@ class PreviewViewport(QtWidgets.QGraphicsView):
         if pixmap_size != self._last_scene_size:
             self._last_scene_size = pixmap_size
             self.setSceneRect(QtCore.QRectF(pixmap.rect()))
+            return True
+        return False
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
-        """Keep the centered empty-state prompt sized to the viewport."""
+        """Keep empty-state prompt, badge, and dynamic fit-to-window scaling updated."""
         super().resizeEvent(event)
         self._empty_label.setGeometry(self.rect())
+        self._source_badge.move(10, 10)
+        if self._source_badge.isVisible():
+            self._source_badge.raise_()
+        if self._auto_fit_enabled and not self._pixmap_item.pixmap().isNull():
+            self.fit_to_window()
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
-        """Zoom smoothly around the mouse cursor on wheel scroll."""
+        """Zoom smoothly around the mouse cursor on wheel scroll (disables auto-fit)."""
+        if self._auto_fit_enabled:
+            self.set_auto_fit(False)
         zoom_factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
         self.scale(zoom_factor, zoom_factor)
 
     def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Double-click anywhere in the viewport to fit the frame to window."""
-        self.fit_to_window()
+        """Double-click anywhere in the viewport to re-enable dynamic fit-to-window."""
+        self.set_auto_fit(True)
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:

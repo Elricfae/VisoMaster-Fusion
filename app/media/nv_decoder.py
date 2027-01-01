@@ -158,12 +158,7 @@ class NvVideoHandle:
             stored_height = int(getattr(meta, "height", 0) or 0)
             num_frames = int(getattr(meta, "num_frames", 0) or 0)
             fps = float(getattr(meta, "average_fps", 0.0) or 0.0)
-            if (
-                stored_width <= 0
-                or stored_height <= 0
-                or num_frames <= 0
-                or fps <= 0.0
-            ):
+            if stored_width <= 0 or stored_height <= 0 or num_frames <= 0 or fps <= 0.0:
                 raise RuntimeError(
                     f"Invalid NVDEC stream metadata ({stored_width}x{stored_height}, "
                     f"frames={num_frames}, fps={fps})"

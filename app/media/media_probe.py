@@ -275,8 +275,7 @@ def nvdec_skip_reason_for_path(file_path: str | Path) -> str | None:
     ext = Path(file_path).suffix.lower()
     if ext in NVDEC_UNSUPPORTED_EXTENSIONS:
         return (
-            f"container '{ext}' lacks reliable random-access seeking "
-            "in PyNvVideoCodec"
+            f"container '{ext}' lacks reliable random-access seeking in PyNvVideoCodec"
         )
     return None
 
@@ -288,9 +287,7 @@ def nvdec_skip_reason_from_probe(info: VideoProbeInfo) -> str | None:
     if not info.has_video:
         return "no video stream found"
     format_tokens = {
-        token.strip().lower()
-        for token in info.format_name.split(",")
-        if token.strip()
+        token.strip().lower() for token in info.format_name.split(",") if token.strip()
     }
     if format_tokens & NVDEC_UNSUPPORTED_CONTAINERS:
         return (

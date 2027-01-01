@@ -8,6 +8,7 @@ never duplicate or fall out of sync.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -102,6 +103,11 @@ class FullscreenOverlayController(QtCore.QObject):
         """Return ``True`` while fullscreen mouseover overlay mode is active."""
         return self._is_active
 
+    def refresh_layout(self) -> None:
+        """Recompute overlay drawer geometries (e.g. after toggling Preview lane)."""
+        if self._is_active:
+            self._layout_overlays()
+
     def toggle(self) -> None:
         """Switch between docked mode and fullscreen overlay mode."""
         if self._is_active:
@@ -124,7 +130,8 @@ class FullscreenOverlayController(QtCore.QObject):
                 panel_widget = dock.widget()
                 if panel_widget is not None:
                     # Reparent the exact same widget instance so state never resets.
-                    dock.setWidget(None)
+                    # Qt C++ accepts nullptr/None to detach the widget without deleting it.
+                    dock.setWidget(cast(QtWidgets.QWidget, None))
                     slot.drawer_layout.addWidget(panel_widget)
                     panel_widget.show()
                     slot.widgets.append(panel_widget)
@@ -223,7 +230,6 @@ class FullscreenOverlayController(QtCore.QObject):
             return
 
         side_w = max(280, min(380, int(host_w * 0.24)))
-        bottom_h = max(160, min(240, int(host_h * 0.24)))
 
         if "left" in self._slots:
             left_slot = self._slots["left"]
@@ -239,6 +245,15 @@ class FullscreenOverlayController(QtCore.QObject):
 
         if "bottom" in self._slots:
             bottom_slot = self._slots["bottom"]
+            desired_h = bottom_slot.drawer.sizeHint().height()
+            for hosted in bottom_slot.widgets:
+                ideal_fn = getattr(hosted, "ideal_content_height", None)
+                if callable(ideal_fn):
+                    desired_h = int(ideal_fn(max(300, host_w - 12))) + 16
+                    break
+            max_bottom_h = max(260, int(host_h * 0.48))
+            target_h = desired_h if desired_h > 0 else int(host_h * 0.32)
+            bottom_h = max(160, min(max_bottom_h, target_h))
             bottom_slot.hotspot.setGeometry(
                 0, host_h - _HOTSPOT_THICKNESS_PX, host_w, _HOTSPOT_THICKNESS_PX
             )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -27,6 +28,7 @@ from app.ui.widgets.cards import (
 from app.ui.widgets.media_filter_bar import MediaFilterBar
 from app.ui.widgets.media_scanner import MediaFolderScanWorker
 from app.ui.widgets.os_actions import reveal_in_file_explorer, trash_file_safely
+from app.ui.widgets.responsive_layout import FlowLayout, fit_spinbox_to_text
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +96,10 @@ class MediaPanel(QtWidgets.QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
 
-        import_row = QtWidgets.QHBoxLayout()
-        import_row.setSpacing(4)
+        self._import_container = QtWidgets.QWidget(self)
+        import_row = FlowLayout(
+            self._import_container, margin=0, h_spacing=4, v_spacing=4
+        )
         files_btn = QtWidgets.QPushButton("+ Files")
         files_btn.clicked.connect(self._on_import_files)
         import_row.addWidget(files_btn)
@@ -117,10 +121,10 @@ class MediaPanel(QtWidgets.QWidget):
 
         self._cam_index_spin = QtWidgets.QSpinBox()
         self._cam_index_spin.setRange(0, 4)
-        self._cam_index_spin.setFixedWidth(42)
+        fit_spinbox_to_text(self._cam_index_spin, "4", min_sample="00")
         self._cam_index_spin.setToolTip("Camera device index")
         import_row.addWidget(self._cam_index_spin)
-        layout.addLayout(import_row)
+        layout.addWidget(self._import_container)
 
         self.filter_bar = MediaFilterBar(self)
         self.filter_bar.filter_changed.connect(self._rebuild_cards)
@@ -474,38 +478,38 @@ class MediaPanel(QtWidgets.QWidget):
 
         if asset is not None:
             menu.addAction(
-                "Preview in Viewport", lambda a=asset: self.asset_selected.emit(a)
+                "Preview in Viewport", partial(self.asset_selected.emit, asset)
             )
             menu.addAction(
                 "Add to Timeline (at Playhead)",
-                lambda a=asset: self.add_to_timeline_requested.emit(a, "playhead"),
+                partial(self.add_to_timeline_requested.emit, asset, "playhead"),
             )
             menu.addAction(
                 "Add to Timeline (at End)",
-                lambda a=asset: self.add_to_timeline_requested.emit(a, "end"),
+                partial(self.add_to_timeline_requested.emit, asset, "end"),
             )
             menu.addSeparator()
             menu.addAction(
                 "Open File Location",
-                lambda p=Path(asset.file_path): reveal_in_file_explorer(p),
+                partial(reveal_in_file_explorer, Path(asset.file_path)),
             )
             menu.addAction(
-                "Remove from Project", lambda aid=asset.id: self.asset_deleted.emit(aid)
+                "Remove from Project", partial(self.asset_deleted.emit, asset.id)
             )
             menu.addAction(
                 "Delete File to Recycle Bin...",
-                lambda a=asset: self._trash_asset_file(a),
+                partial(self._trash_asset_file, asset),
             )
             menu.addSeparator()
         elif is_folder_header and item is not None:
             folder_key = str(item.data(Qt.ItemDataRole.UserRole))
             menu.addAction(
                 "Open Folder in Explorer",
-                lambda p=Path(folder_key): reveal_in_file_explorer(p),
+                partial(reveal_in_file_explorer, Path(folder_key)),
             )
             menu.addAction(
                 "Remove Folder from Project",
-                lambda fk=folder_key: self._remove_folder_group(fk),
+                partial(self._remove_folder_group, folder_key),
             )
             menu.addSeparator()
         else:
@@ -513,21 +517,11 @@ class MediaPanel(QtWidgets.QWidget):
             menu.addAction("Import Folder...", self._on_import_folder)
             menu.addSeparator()
 
-        size_menu = menu.addMenu("Card Size")
-        for preset in (
-            CardSizePreset.SMALL,
-            CardSizePreset.MEDIUM,
-            CardSizePreset.LARGE,
-        ):
-            size_menu.addAction(
-                preset.value, lambda p=preset: self.card_manager.apply_size_preset(p)
-            )
+        self.card_manager.add_size_preset_submenu(menu)
         if self.filter_bar.group_btn.isChecked():
             menu.addAction("Expand All Folders", self._expand_all_folders)
             menu.addAction("Collapse All Folders", self._collapse_all_folders)
         if self._assets:
             menu.addSeparator()
-            menu.addAction(
-                "Clear All Media", lambda _c=False: self.clear_all_requested.emit()
-            )
+            menu.addAction("Clear All Media", self.clear_all_requested.emit)
         menu.exec(self._card_list.viewport().mapToGlobal(point))
