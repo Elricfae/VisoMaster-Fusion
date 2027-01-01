@@ -18,6 +18,8 @@
 visomaster.ico
 .vs
 .vscode/
+.agents/
+AGENTS.md
 app/ui/core/main_window.py
 app/ui/core/media_rc.py
 data.json
@@ -34,6 +36,7 @@ model_assets/liveportrait_onnx/*.trt
 !model_assets/mouth_action_detector/model.onnx
 model_assets/osdface/*.data
 model_assets/osdface/*.zip*
+model_assets/ref-ldm_embedding/*.pt
 model_assets/reference_kv_data/
 model_assets/torch_compile_cache
 output/
@@ -43,6 +46,7 @@ source_videos/
 startup_parameters*.json
 tensorrt-engines/
 tensorrt-rtx-cache/
+coreml-cache/
 test_frames*/
 test_videos*/
 presets/
