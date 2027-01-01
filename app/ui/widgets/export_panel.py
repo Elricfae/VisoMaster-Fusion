@@ -1,0 +1,175 @@
+"""Detachable Export & SQLite Jobs Queue dock panel."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from PySide6 import QtCore, QtWidgets
+
+from app.core.models import ExportProfile, JobRecord
+
+
+class ExportPanel(QtWidgets.QWidget):
+    """Configures multi-codec video exports and manages the persistent SQLite Jobs queue."""
+
+    export_now_requested = QtCore.Signal(object)
+    export_cancel_requested = QtCore.Signal()
+    enqueue_job_requested = QtCore.Signal(str, object)
+    run_queue_requested = QtCore.Signal()
+    cancel_queue_requested = QtCore.Signal()
+    clear_finished_jobs_requested = QtCore.Signal()
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._export_running = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        """Build encoding profile form, progress bar, and SQLite Jobs list."""
+        root_layout = QtWidgets.QVBoxLayout(self)
+        root_layout.setContentsMargins(6, 6, 6, 6)
+        root_layout.setSpacing(6)
+
+        form = QtWidgets.QFormLayout()
+        path_row = QtWidgets.QHBoxLayout()
+        self._output_path_edit = QtWidgets.QLineEdit(
+            str(Path.home() / "visomaster_export.mp4")
+        )
+        browse_btn = QtWidgets.QPushButton("...")
+        browse_btn.setFixedWidth(28)
+        browse_btn.clicked.connect(self._on_browse_output)
+        path_row.addWidget(self._output_path_edit, stretch=1)
+        path_row.addWidget(browse_btn)
+        form.addRow("Output:", path_row)
+
+        self._container_combo = QtWidgets.QComboBox()
+        self._container_combo.addItems(["mp4", "mkv", "mov"])
+        self._container_combo.currentTextChanged.connect(self._sync_output_extension)
+        form.addRow("Container:", self._container_combo)
+
+        self._codec_combo = QtWidgets.QComboBox()
+        self._codec_combo.addItem("H.264 (NVENC / x264)", "h264")
+        self._codec_combo.addItem("H.265 / HEVC", "h265")
+        self._codec_combo.addItem("Apple ProRes 422 HQ", "prores")
+        self._codec_combo.addItem("Lossless FFV1", "ffv1_lossless")
+        form.addRow("Codec:", self._codec_combo)
+
+        self._crf_spin = QtWidgets.QSpinBox()
+        self._crf_spin.setRange(0, 51)
+        self._crf_spin.setValue(18)
+        self._crf_spin.setToolTip(
+            "Lower values = higher quality (18 is visually lossless)"
+        )
+        form.addRow("Quality (CRF/CQ):", self._crf_spin)
+
+        self._audio_checkbox = QtWidgets.QCheckBox("Include Audio")
+        self._audio_checkbox.setChecked(True)
+        form.addRow("", self._audio_checkbox)
+        root_layout.addLayout(form)
+
+        action_row = QtWidgets.QHBoxLayout()
+        self._export_btn = QtWidgets.QPushButton("Export Now")
+        self._export_btn.clicked.connect(self._on_export_clicked)
+        action_row.addWidget(self._export_btn)
+
+        queue_btn = QtWidgets.QPushButton("+ Add to Jobs")
+        queue_btn.clicked.connect(self._on_enqueue_clicked)
+        action_row.addWidget(queue_btn)
+        root_layout.addLayout(action_row)
+
+        self._progress_bar = QtWidgets.QProgressBar()
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        root_layout.addWidget(self._progress_bar)
+
+        self._status_label = QtWidgets.QLabel("Idle")
+        self._status_label.setProperty("role", "muted")
+        root_layout.addWidget(self._status_label)
+
+        jobs_header = QtWidgets.QHBoxLayout()
+        jobs_header.addWidget(QtWidgets.QLabel("Jobs Queue (SQLite):"))
+        jobs_header.addStretch(1)
+
+        run_queue_btn = QtWidgets.QPushButton("Run Queue")
+        run_queue_btn.clicked.connect(lambda _c=False: self.run_queue_requested.emit())
+        jobs_header.addWidget(run_queue_btn)
+
+        cancel_queue_btn = QtWidgets.QPushButton("Stop")
+        cancel_queue_btn.clicked.connect(
+            lambda _c=False: self.cancel_queue_requested.emit()
+        )
+        jobs_header.addWidget(cancel_queue_btn)
+
+        clear_btn = QtWidgets.QPushButton("Clear Done")
+        clear_btn.clicked.connect(
+            lambda _c=False: self.clear_finished_jobs_requested.emit()
+        )
+        jobs_header.addWidget(clear_btn)
+        root_layout.addLayout(jobs_header)
+
+        self._jobs_list = QtWidgets.QListWidget()
+        root_layout.addWidget(self._jobs_list, stretch=1)
+
+    def build_export_profile(self) -> ExportProfile:
+        """Build an ``ExportProfile`` snapshot from the current form controls."""
+        return ExportProfile(
+            output_path=self._output_path_edit.text().strip(),
+            container=self._container_combo.currentText(),
+            video_codec=str(self._codec_combo.currentData()),
+            quality_crf=int(self._crf_spin.value()),
+            include_audio=self._audio_checkbox.isChecked(),
+        )
+
+    def set_export_running(self, running: bool, status_text: str = "") -> None:
+        """Toggle Export Now button into Cancel mode while exporting."""
+        self._export_running = running
+        self._export_btn.setText("Cancel Export" if running else "Export Now")
+        if status_text:
+            self._status_label.setText(status_text)
+
+    def set_export_progress(
+        self, current_frame: int, total_frames: int, fps: float
+    ) -> None:
+        """Update progress bar and live FPS indicator during active export."""
+        percent = int(round((current_frame / float(max(1, total_frames))) * 100.0))
+        self._progress_bar.setValue(max(0, min(100, percent)))
+        self._status_label.setText(
+            f"Exporting frame {current_frame}/{total_frames} ({fps:.1f} fps)"
+        )
+
+    def set_jobs(self, jobs: Sequence[JobRecord]) -> None:
+        """Render persisted ``JobRecord`` entries from ``app_data.db``."""
+        self._jobs_list.clear()
+        for job in jobs:
+            pct = int(round(job.progress * 100.0))
+            suffix = f" ({pct}%)" if job.status == "running" else ""
+            err = f" — {job.error_text}" if job.error_text else ""
+            label = f"[{job.status.upper()}{suffix}] {job.name} -> {Path(job.export_profile.output_path).name}{err}"
+            self._jobs_list.addItem(label)
+
+    def _on_browse_output(self) -> None:
+        ext = self._container_combo.currentText()
+        selected, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Output Video",
+            self._output_path_edit.text(),
+            f"Video (*.{ext})",
+        )
+        if selected:
+            self._output_path_edit.setText(selected)
+
+    def _sync_output_extension(self, container: str) -> None:
+        current = Path(self._output_path_edit.text().strip() or "export.mp4")
+        self._output_path_edit.setText(str(current.with_suffix(f".{container}")))
+
+    def _on_export_clicked(self) -> None:
+        if self._export_running:
+            self.export_cancel_requested.emit()
+        else:
+            self.export_now_requested.emit(self.build_export_profile())
+
+    def _on_enqueue_clicked(self) -> None:
+        profile = self.build_export_profile()
+        job_name = Path(profile.output_path).stem or "Render Job"
+        self.enqueue_job_requested.emit(job_name, profile)

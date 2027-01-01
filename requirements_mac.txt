@@ -48,6 +48,7 @@ darkdetect==0.8.0
 
 # --- Support ---
 omegaconf==2.4.0
+pydantic==2.14.4
 ftfy==6.3.1
 regex==2026.12.10
 requests==2.34.2

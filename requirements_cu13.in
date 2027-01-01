@@ -49,6 +49,7 @@ pyqt-toast-notification
 certifi
 packaging
 psutil
+pydantic>=2,<3
 requests
 send2trash
 tqdm

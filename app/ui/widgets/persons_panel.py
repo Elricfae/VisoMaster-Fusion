@@ -1,0 +1,217 @@
+"""Persons & Input Faces panel powered by ``CardManager`` in 1:1 square mode."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Sequence
+from pathlib import Path
+
+import numpy as np
+from PySide6 import QtCore, QtWidgets
+
+from app.core.models import PersonRecord, ThemeTokens
+from app.media.frame_source import IMAGE_EXTENSIONS
+from app.media.thumbnails import encode_rgb_to_jpeg
+from app.ui.widgets.cards import CardLayoutMode, CardManager, CardSizePreset
+
+
+class PersonsPanel(QtWidgets.QWidget):
+    """Square 1:1 card gallery for Persons and their reference face thumbnails."""
+
+    person_created = QtCore.Signal(object)
+    person_updated = QtCore.Signal(object)
+    person_deleted = QtCore.Signal(str)
+    person_selected = QtCore.Signal(str)
+
+    def __init__(
+        self,
+        theme_tokens: ThemeTokens | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._persons_by_id: dict[str, PersonRecord] = {}
+        self._build_ui(theme_tokens or ThemeTokens())
+
+    def _build_ui(self, theme_tokens: ThemeTokens) -> None:
+        """Create Person actions, 1:1 card size picker, and square card grid."""
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+
+        controls_row = QtWidgets.QHBoxLayout()
+        add_btn = QtWidgets.QPushButton("+ Person")
+        add_btn.clicked.connect(self._on_add_person)
+        controls_row.addWidget(add_btn)
+
+        face_btn = QtWidgets.QPushButton("Set Face")
+        face_btn.setToolTip(
+            "Attach a square 1:1 reference face thumbnail to this Person"
+        )
+        face_btn.clicked.connect(self._on_set_reference_face)
+        controls_row.addWidget(face_btn)
+
+        rename_btn = QtWidgets.QPushButton("Rename")
+        rename_btn.clicked.connect(self._on_rename_person)
+        controls_row.addWidget(rename_btn)
+
+        delete_btn = QtWidgets.QPushButton("Delete")
+        delete_btn.clicked.connect(self._on_delete_person)
+        controls_row.addWidget(delete_btn)
+        layout.addLayout(controls_row)
+
+        size_row = QtWidgets.QHBoxLayout()
+        size_row.addWidget(QtWidgets.QLabel("Face Cards (1:1):"))
+        size_row.addStretch(1)
+        self._size_combo = QtWidgets.QComboBox()
+        size_row.addWidget(self._size_combo)
+        layout.addLayout(size_row)
+
+        self._card_list = QtWidgets.QListWidget()
+        self._card_list.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self._card_list.customContextMenuRequested.connect(self._on_context_menu)
+        self._card_list.currentItemChanged.connect(self._on_selection_changed)
+        layout.addWidget(self._card_list, stretch=1)
+
+        self.card_manager = CardManager(
+            self._card_list,
+            size_combobox=self._size_combo,
+            layout_mode=CardLayoutMode.SQUARE_1_1,
+            default_preset=CardSizePreset.MEDIUM,
+            theme_tokens=theme_tokens,
+            parent=self,
+        )
+
+        scan_btn = QtWidgets.QPushButton("Quick Scan Timeline Faces (Phase 6)")
+        scan_btn.setEnabled(False)
+        scan_btn.setToolTip(
+            "Multi-video background face scan and clustering lands in Phase 6."
+        )
+        layout.addWidget(scan_btn)
+
+    def apply_theme_tokens(self, theme_tokens: ThemeTokens) -> None:
+        """Sync square card colors live with ``ThemeManager``."""
+        self.card_manager.set_theme_tokens(theme_tokens)
+
+    def set_persons(self, persons: Sequence[PersonRecord]) -> None:
+        """Rebuild 1:1 Person cards from persisted ``PersonRecord`` entries."""
+        self._persons_by_id = {person.id: person for person in persons}
+        self._card_list.clear()
+        for person in persons:
+            item = QtWidgets.QListWidgetItem(person.name)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, person.id)
+            thumb_b64 = person.source_identity.get("thumbnail_b64")
+            if isinstance(thumb_b64, str) and thumb_b64:
+                CardManager.set_item_thumbnail_bytes(
+                    item, base64.b64decode(thumb_b64), badge_text="ID"
+                )
+            self._card_list.addItem(item)
+
+    def _selected_person(self) -> PersonRecord | None:
+        """Return the highlighted ``PersonRecord`` or ``None``."""
+        current = self._card_list.currentItem()
+        if current is None:
+            return None
+        person_id = str(current.data(QtCore.Qt.ItemDataRole.UserRole))
+        return self._persons_by_id.get(person_id)
+
+    def _on_add_person(self) -> None:
+        suggested = f"Person {len(self._persons_by_id) + 1}"
+        name_text, accepted = QtWidgets.QInputDialog.getText(
+            self, "New Person", "Person label:", text=suggested
+        )
+        cleaned = name_text.strip()
+        if accepted and cleaned:
+            self.person_created.emit(PersonRecord(name=cleaned))
+
+    def _on_set_reference_face(self) -> None:
+        """Pick an image file, crop to a 1:1 thumbnail, and store it on the Person."""
+        person = self._selected_person()
+        if person is None:
+            return
+        exts = " ".join(f"*{ext}" for ext in sorted(IMAGE_EXTENSIONS))
+        selected, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select Reference Face Image", "", f"Images ({exts})"
+        )
+        if not selected:
+            return
+        from PIL import Image
+
+        with Image.open(Path(selected)) as image:
+            rgb_array = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        square_jpeg = encode_rgb_to_jpeg(
+            rgb_array, max_width=180, max_height=180, crop_to_fill=True
+        )
+        updated_identity = dict(person.source_identity)
+        updated_identity["reference_image_path"] = selected
+        updated_identity["thumbnail_b64"] = base64.b64encode(square_jpeg).decode(
+            "ascii"
+        )
+        self.person_updated.emit(
+            person.model_copy(update={"source_identity": updated_identity})
+        )
+
+    def _on_rename_person(self) -> None:
+        person = self._selected_person()
+        if person is None:
+            return
+        name_text, accepted = QtWidgets.QInputDialog.getText(
+            self, "Rename Person", "New label:", text=person.name
+        )
+        cleaned = name_text.strip()
+        if accepted and cleaned and cleaned != person.name:
+            self.person_updated.emit(person.model_copy(update={"name": cleaned}))
+
+    def _on_delete_person(self) -> None:
+        person = self._selected_person()
+        if person is not None:
+            self.person_deleted.emit(person.id)
+
+    def _on_selection_changed(
+        self,
+        current: QtWidgets.QListWidgetItem | None,
+        _previous: QtWidgets.QListWidgetItem | None,
+    ) -> None:
+        if current is None:
+            return
+        self.person_selected.emit(str(current.data(QtCore.Qt.ItemDataRole.UserRole)))
+
+    def _on_context_menu(self, point: QtCore.QPoint) -> None:
+        """Show right-click menu on a Person 1:1 card or empty panel space."""
+        item = self._card_list.itemAt(point)
+        if item is not None:
+            self._card_list.setCurrentItem(item)
+        person = self._selected_person() if item is not None else None
+        menu = QtWidgets.QMenu(self)
+
+        if person is not None:
+            menu.addAction("Set Reference Face...", self._on_set_reference_face)
+            menu.addAction("Rename Person...", self._on_rename_person)
+            toggle_action = menu.addAction("Enabled")
+            if toggle_action is not None:
+                toggle_action.setCheckable(True)
+                toggle_action.setChecked(person.enabled)
+                toggle_action.toggled.connect(
+                    lambda checked, p=person: self.person_updated.emit(
+                        p.model_copy(update={"enabled": checked})
+                    )
+                )
+            menu.addSeparator()
+            menu.addAction("Delete Person", self._on_delete_person)
+            menu.addSeparator()
+        else:
+            menu.addAction("+ New Person...", self._on_add_person)
+            menu.addSeparator()
+
+        size_menu = menu.addMenu("Card Size")
+        for preset in (
+            CardSizePreset.SMALL,
+            CardSizePreset.MEDIUM,
+            CardSizePreset.LARGE,
+        ):
+            size_menu.addAction(
+                preset.value,
+                lambda p=preset: self.card_manager.apply_size_preset(p),
+            )
+        menu.exec(self._card_list.viewport().mapToGlobal(point))
