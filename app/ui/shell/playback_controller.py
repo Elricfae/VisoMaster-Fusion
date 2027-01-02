@@ -479,7 +479,6 @@ class PlaybackController(QtCore.QObject):
                 return
 
             self.stop_webcam()
-            self.thumbnail_worker.clear_timeline_pending()
             total_frames = max(1, total_timeline_frames(snap.clips))
             start_frame = self.clock.current_frame
             if start_frame >= total_frames - 1 and total_frames > 1:

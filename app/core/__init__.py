@@ -33,6 +33,7 @@ from app.core.paths import (
 from app.core.timecode import (
     format_timecode,
     frames_to_seconds,
+    parse_flexible_timecode,
     parse_timecode,
     seconds_to_frames,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "get_modules_dir",
     "get_project_root",
     "new_entity_id",
+    "parse_flexible_timecode",
     "parse_timecode",
     "seconds_to_frames",
 ]

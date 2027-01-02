@@ -215,6 +215,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
         )
         icon_rect = QtCore.QRect(icon_x, icon_y, icon_w, icon_h)
 
+        painter.fillRect(icon_rect, QtGui.QColor(self._tokens.bg_base))
         scaled_pm = self._get_scaled_pixmap(
             index.data(THUMBNAIL_BYTES_ROLE),
             icon_w,
@@ -225,8 +226,6 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
             draw_x = icon_rect.x() + (icon_rect.width() - scaled_pm.width()) // 2
             draw_y = icon_rect.y() + (icon_rect.height() - scaled_pm.height()) // 2
             painter.drawPixmap(draw_x, draw_y, scaled_pm)
-        else:
-            painter.fillRect(icon_rect, QtGui.QColor(self._tokens.bg_base))
 
         badge_text = str(index.data(CARD_BADGE_ROLE) or "")
         if badge_text:

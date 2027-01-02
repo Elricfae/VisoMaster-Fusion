@@ -164,9 +164,33 @@ def fit_spinbox_to_text(
     min_sample: str,
 ) -> None:
     """Size ``spinbox`` dynamically so ``text`` and spin arrows are never clipped."""
-    sample = text if len(text) >= len(min_sample) else min_sample
-    text_width = spinbox.fontMetrics().horizontalAdvance(sample)
+    spinbox.ensurePolished()
+    metrics = spinbox.fontMetrics()
+    text_width = max(metrics.horizontalAdvance(text), metrics.horizontalAdvance(min_sample))
     # Include frame border, horizontal QSS padding, up/down spin buttons, and slack.
     needed_width = max(64, text_width + 48)
-    spinbox.setMinimumWidth(needed_width)
-    spinbox.setMaximumWidth(needed_width + 12)
+    if spinbox.minimumWidth() != needed_width or spinbox.maximumWidth() != needed_width + 12:
+        spinbox.setMinimumWidth(needed_width)
+        spinbox.setMaximumWidth(needed_width + 12)
+        spinbox.updateGeometry()
+
+
+def fit_line_edit_to_text(
+    line_edit: QtWidgets.QLineEdit,
+    text: str,
+    *,
+    min_sample: str,
+) -> None:
+    """Size ``line_edit`` dynamically to fit ``text`` in its polished font without clipping."""
+    line_edit.ensurePolished()
+    metrics = line_edit.fontMetrics()
+    text_width = max(metrics.horizontalAdvance(text), metrics.horizontalAdvance(min_sample))
+    c_margins = line_edit.contentsMargins()
+    t_margins = line_edit.textMargins()
+    h_margins = c_margins.left() + c_margins.right() + t_margins.left() + t_margins.right()
+    # Include QSS border/padding, internal text margins, and caret breathing room.
+    needed_width = max(72, text_width + h_margins + 28)
+    if line_edit.minimumWidth() != needed_width or line_edit.maximumWidth() != needed_width + 12:
+        line_edit.setMinimumWidth(needed_width)
+        line_edit.setMaximumWidth(needed_width + 12)
+        line_edit.updateGeometry()

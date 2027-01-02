@@ -144,7 +144,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QListWidget, QScrollA
     padding: 3px 6px;
 }
 
-QSpinBox[role="mono"], QTimeEdit[role="mono"] {
+QLineEdit[role="mono"], QSpinBox[role="mono"], QTimeEdit[role="mono"] {
     font-family: "$font_mono";
 }
 

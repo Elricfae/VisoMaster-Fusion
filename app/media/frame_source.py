@@ -127,10 +127,11 @@ def probe_media_file(
 
     suffix = resolved_path.suffix.lower()
     if suffix in IMAGE_EXTENSIONS:
-        from PIL import Image
+        from PIL import Image, ImageOps
 
         with Image.open(resolved_path) as image:
-            width, height = image.size
+            transposed = ImageOps.exif_transpose(image) or image
+            width, height = transposed.size
         default_frames = max(1, int(round(max(0.1, default_image_duration_sec) * 30.0)))
         return MediaAsset(
             kind="image",
@@ -154,13 +155,19 @@ def probe_media_file(
 
     fps_invalid = not math.isfinite(raw_fps) or not (1.0 <= raw_fps <= 240.0)
     count_invalid = raw_frame_count <= 1
+    dims_invalid = width <= 0 or height <= 0
     fps = 30.0 if fps_invalid else raw_fps
     frame_count = max(1, raw_frame_count)
 
     # Guard VFR MKV/WebM files where OpenCV reports 1000 fps or -1/0 frames.
-    if fps_invalid or count_invalid:
+    if fps_invalid or count_invalid or dims_invalid:
         probe_info = probe_video_info(resolved_path)
         if probe_info.probed:
+            if dims_invalid and probe_info.width > 0 and probe_info.height > 0:
+                if probe_info.rotation in (90, 270):
+                    width, height = probe_info.height, probe_info.width
+                else:
+                    width, height = probe_info.width, probe_info.height
             if fps_invalid and 1.0 <= probe_info.avg_fps <= 240.0:
                 fps = probe_info.avg_fps
             if count_invalid and probe_info.duration_sec > 0.0:
@@ -381,10 +388,11 @@ class MediaSourcePool:
                 return cached_rgb
 
         try:
-            from PIL import Image
+            from PIL import Image, ImageOps
 
             with Image.open(file_path) as image:
-                rgb_array = np.asarray(image.convert("RGB"), dtype=np.uint8)
+                transposed = ImageOps.exif_transpose(image) or image
+                rgb_array = np.asarray(transposed.convert("RGB"), dtype=np.uint8)
         except Exception as exc:
             logger.warning("Failed to decode image %s: %s", file_path, exc)
             return None

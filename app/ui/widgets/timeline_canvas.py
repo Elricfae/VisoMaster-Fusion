@@ -41,6 +41,12 @@ _LABEL_BAR_HEIGHT_PX = 18
 _EDGE_HIT_PX = 6
 _MAX_TIMELINE_THUMB_CACHE = 600
 _MIN_PPF = 1e-6
+_MIN_TILE_ASPECT = 0.45
+_MAX_TILE_ASPECT = 2.5
+_MIN_TILE_WIDTH_PX = 18
+_MAX_TILE_WIDTH_PX = 104
+_THUMB_ENCODE_SCALE = 2
+_TILE_ASPECT_FILL_TOLERANCE = 0.05
 
 _RULER_FRAME_STEPS: tuple[int, ...] = (1, 2, 5, 10, 15)
 _RULER_SECOND_STEPS: tuple[int, ...] = (
@@ -132,8 +138,6 @@ class TimelineCanvas(QtWidgets.QWidget):
         self._pending_preview_drag_clip: TimelineClip | None = None
         self._pending_preview_drag_pos = QtCore.QPoint()
 
-        self._playback_active = False
-        self._pending_refresh_after_playback = False
         self._thumb_cache: dict[str, dict[int, QtGui.QPixmap]] = {}
         self._cached_frames_sorted: dict[str, list[int]] = {}
         self._total_cached_thumbs = 0
@@ -186,30 +190,21 @@ class TimelineCanvas(QtWidgets.QWidget):
 
     def set_viewport_scale(self, pixels_per_frame: float, canvas_width: int) -> None:
         """Update canvas horizontal scale and minimum width driven by ``TimelinePanel``."""
-        self._pixels_per_frame = max(_MIN_PPF, float(pixels_per_frame))
-        self.setMinimumWidth(max(0, int(canvas_width)))
+        new_ppf = max(_MIN_PPF, float(pixels_per_frame))
+        new_width = max(0, int(canvas_width))
+        if (
+            abs(new_ppf - self._pixels_per_frame) <= 1e-9
+            and new_width == self.minimumWidth()
+        ):
+            return
+        self._pixels_per_frame = new_ppf
+        self.setMinimumWidth(new_width)
         self.updateGeometry()
         self.update()
         self.schedule_thumbnail_refresh()
 
-    def set_playback_active(self, active: bool) -> None:
-        """Pause strip decoding during playback and resume automatically when stopped."""
-        is_active = bool(active)
-        if is_active == self._playback_active:
-            return
-        self._playback_active = is_active
-        if is_active:
-            self._thumb_flush_timer.stop()
-            self.clear_stale_thumbnails_requested.emit()
-        elif self._pending_refresh_after_playback:
-            self._pending_refresh_after_playback = False
-            self.schedule_thumbnail_refresh()
-
     def schedule_thumbnail_refresh(self) -> None:
         """Debounce visible-strip thumbnail scanning across scroll, zoom, and resize."""
-        if self._playback_active:
-            self._pending_refresh_after_playback = True
-            return
         self._thumb_flush_timer.start()
 
     def set_playhead(self, frame_index: int) -> None:
@@ -299,7 +294,7 @@ class TimelineCanvas(QtWidgets.QWidget):
 
         if best_frame is None:
             return None
-        if max_distance is not None and not (best_dist < max_distance):
+        if max_distance is not None and best_dist > max_distance:
             return None
         return best_frame
 
@@ -365,11 +360,14 @@ class TimelineCanvas(QtWidgets.QWidget):
         """Return ``(tile_width_px, tile_height_px)`` matching track height & aspect."""
         thumb_h = max(24, _TRACK_HEIGHT_PX - _LABEL_BAR_HEIGHT_PX)
         if asset.width > 0 and asset.height > 0:
-            aspect = max(0.75, min(2.2, asset.width / float(asset.height)))
+            raw_aspect = asset.width / float(asset.height)
+            aspect = max(_MIN_TILE_ASPECT, min(_MAX_TILE_ASPECT, raw_aspect))
         else:
             aspect = 16.0 / 9.0
-        # Quantize width to multiples of 8 px so SQLite thumbnail cache keys stay stable.
-        tile_w = max(48, int(round((thumb_h * aspect) / 8.0)) * 8)
+        tile_w = max(
+            _MIN_TILE_WIDTH_PX,
+            min(_MAX_TILE_WIDTH_PX, int(round(thumb_h * aspect))),
+        )
         return tile_w, thumb_h
 
     def _iter_visible_clip_slots(
@@ -415,9 +413,6 @@ class TimelineCanvas(QtWidgets.QWidget):
 
     def _flush_visible_thumbnails(self) -> None:
         """Compute all visible missing strip tiles and dispatch one cancellable batch."""
-        if self._playback_active:
-            self._pending_refresh_after_playback = True
-            return
         if not self._clips:
             self.clear_stale_thumbnails_requested.emit()
             return
@@ -436,11 +431,13 @@ class TimelineCanvas(QtWidgets.QWidget):
 
             if asset.kind == "image":
                 tile_w, tile_h = self._tile_dimensions_for_asset(asset)
+                encode_w = tile_w * _THUMB_ENCODE_SCALE
+                encode_h = tile_h * _THUMB_ENCODE_SCALE
                 if 0 not in self._thumb_cache.get(asset.id, {}):
-                    key = (asset.id, 0, tile_w)
+                    key = (asset.id, 0, encode_w)
                     if key not in seen:
                         seen.add(key)
-                        batch.append((asset.id, 0, tile_w, tile_h, 0))
+                        batch.append((asset.id, 0, encode_w, encode_h, 0))
                 continue
 
             for (
@@ -457,15 +454,17 @@ class TimelineCanvas(QtWidgets.QWidget):
                 )
                 if hit is not None:
                     continue
-                key = (asset.id, target_frame, tile_w)
+                encode_w = tile_w * _THUMB_ENCODE_SCALE
+                encode_h = tile_h * _THUMB_ENCODE_SCALE
+                key = (asset.id, target_frame, encode_w)
                 if key not in seen:
                     seen.add(key)
                     batch.append(
                         (
                             asset.id,
                             target_frame,
-                            tile_w,
-                            tile_h,
+                            encode_w,
+                            encode_h,
                             max(0, int(reuse_tol)),
                         )
                     )
@@ -494,6 +493,7 @@ class TimelineCanvas(QtWidgets.QWidget):
         visible_rect = event.rect()
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.fillRect(visible_rect, QtGui.QColor(self._tokens.bg_base))
 
         self._paint_ruler(painter, visible_rect)
@@ -625,20 +625,12 @@ class TimelineCanvas(QtWidgets.QWidget):
 
                     target_rect = QtCore.QRect(tile_x, rect.top(), tile_w, tile_h)
                     if pixmap is not None:
-                        scaled = pixmap.scaled(
-                            target_rect.size(),
-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
-                        src_x = max(0, (scaled.width() - target_rect.width()) // 2)
-                        src_y = max(0, (scaled.height() - target_rect.height()) // 2)
-                        painter.drawPixmap(
-                            target_rect,
-                            scaled,
-                            QtCore.QRect(
-                                src_x, src_y, target_rect.width(), target_rect.height()
-                            ),
-                        )
+                        self._paint_tile_pixmap(painter, target_rect, pixmap)
+                        if tile_x > rect.left():
+                            painter.setPen(tile_divider)
+                            painter.drawLine(
+                                tile_x, rect.top(), tile_x, target_rect.bottom()
+                            )
                     else:
                         painter.setPen(tile_divider)
                         painter.drawRect(target_rect.adjusted(0, 0, -1, -1))
@@ -728,6 +720,54 @@ class TimelineCanvas(QtWidgets.QWidget):
                     painter.drawLine(
                         rect.right() - 3, grip_top, rect.right() - 3, grip_bottom
                     )
+
+    def _paint_tile_pixmap(
+        self,
+        painter: QtGui.QPainter,
+        target_rect: QtCore.QRect,
+        pixmap: QtGui.QPixmap,
+    ) -> None:
+        """Paint ``pixmap`` inside ``target_rect`` preserving its native aspect ratio."""
+        pm_w = pixmap.width()
+        pm_h = pixmap.height()
+        if (
+            pm_w <= 0
+            or pm_h <= 0
+            or target_rect.width() <= 0
+            or target_rect.height() <= 0
+        ):
+            return
+
+        pm_aspect = pm_w / float(pm_h)
+        tile_aspect = target_rect.width() / float(target_rect.height())
+        aspect_diff = abs(pm_aspect - tile_aspect) / max(pm_aspect, tile_aspect)
+
+        if aspect_diff <= _TILE_ASPECT_FILL_TOLERANCE:
+            # Aspects match within rounding tolerance (~1 px): fill edge-to-edge cleanly
+            # with a tiny centered source trim so there are no 1 px seams between tiles.
+            if pm_aspect > tile_aspect:
+                src_w = max(1, int(round(pm_h * tile_aspect)))
+                src_x = max(0, (pm_w - src_w) // 2)
+                src_rect = QtCore.QRect(src_x, 0, min(pm_w, src_w), pm_h)
+            else:
+                src_h = max(1, int(round(pm_w / tile_aspect)))
+                src_y = max(0, (pm_h - src_h) // 2)
+                src_rect = QtCore.QRect(0, src_y, pm_w, min(pm_h, src_h))
+            painter.drawPixmap(target_rect, pixmap, src_rect)
+            return
+
+        # Extreme aspect ratios beyond tile bounds (or legacy mismatched metadata):
+        # letterbox/pillarbox cleanly so subjects are never heavily cropped or stretched.
+        painter.fillRect(target_rect, QtGui.QColor(self._tokens.bg_base))
+        fit_size = pixmap.size().scaled(
+            target_rect.size(), Qt.AspectRatioMode.KeepAspectRatio
+        )
+        draw_x = target_rect.x() + (target_rect.width() - fit_size.width()) // 2
+        draw_y = target_rect.y() + (target_rect.height() - fit_size.height()) // 2
+        painter.drawPixmap(
+            QtCore.QRect(draw_x, draw_y, fit_size.width(), fit_size.height()),
+            pixmap,
+        )
 
     def _paint_snap_guide(self, painter: QtGui.QPainter) -> None:
         if self._snap_guide_frame is None:

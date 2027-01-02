@@ -255,9 +255,6 @@ class TimelineLaneWidget(QtWidgets.QFrame):
         self._apply_zoom_geometry(anchor_mode="none")
         self._scroll_area.horizontalScrollBar().setValue(0)
 
-    def set_playback_active(self, is_playing: bool) -> None:
-        self.canvas.set_playback_active(is_playing)
-
     def set_playhead_frame(self, frame_index: int) -> None:
         self._playhead_frame = max(0, int(frame_index))
         self.canvas.set_playhead(self._playhead_frame)

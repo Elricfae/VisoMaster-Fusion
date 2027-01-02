@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 
 def _validated_fps(frames_per_second: float) -> float:
     """Ensure ``frames_per_second`` is positive before performing math."""
@@ -57,6 +59,62 @@ def parse_timecode(timecode_text: str, frames_per_second: float) -> int:
 
     total_seconds = (hours * 3600) + (minutes * 60) + seconds
     return (total_seconds * nominal_fps) + frame_part
+
+
+def parse_flexible_timecode(timecode_text: str, frames_per_second: float) -> int:
+    """Parse ``HH:MM:SS:FF``, ``MM:SS:FF``, ``MM:SS``, or seconds into a frame index."""
+    safe_fps = _validated_fps(frames_per_second)
+    nominal_fps = max(1, int(round(safe_fps)))
+
+    raw = timecode_text.strip()
+    if not raw:
+        raise ValueError("Timecode text cannot be empty.")
+
+    normalized = raw.replace(";", ":")
+    if ":" in normalized:
+        segments = [seg.strip() for seg in normalized.split(":")]
+        if any(not seg for seg in segments):
+            raise ValueError(f"Malformed timecode: {timecode_text!r}.")
+        if len(segments) == 4:
+            hours, minutes, seconds, frame_part = (int(seg) for seg in segments)
+            if min(hours, minutes, seconds, frame_part) < 0:
+                raise ValueError(
+                    f"Timecode components cannot be negative: {timecode_text!r}."
+                )
+            return (((hours * 3600) + (minutes * 60) + seconds) * nominal_fps) + (
+                frame_part
+            )
+        if len(segments) == 3:
+            minutes, seconds, frame_part = (int(seg) for seg in segments)
+            if min(minutes, seconds, frame_part) < 0:
+                raise ValueError(
+                    f"Timecode components cannot be negative: {timecode_text!r}."
+                )
+            return (((minutes * 60) + seconds) * nominal_fps) + frame_part
+        if len(segments) == 2:
+            minutes = int(segments[0])
+            if minutes < 0:
+                raise ValueError(
+                    f"Timecode components cannot be negative: {timecode_text!r}."
+                )
+            if "." in segments[1]:
+                sec_float = float(segments[1])
+                if not math.isfinite(sec_float) or sec_float < 0.0:
+                    raise ValueError(f"Invalid seconds value: {timecode_text!r}.")
+                return seconds_to_frames((minutes * 60.0) + sec_float, safe_fps)
+            seconds = int(segments[1])
+            if seconds < 0:
+                raise ValueError(
+                    f"Timecode components cannot be negative: {timecode_text!r}."
+                )
+            return ((minutes * 60) + seconds) * nominal_fps
+        raise ValueError(f"Unsupported timecode format: {timecode_text!r}.")
+
+    sec_text = normalized[:-1].strip() if normalized.lower().endswith("s") else normalized
+    sec_value = float(sec_text)
+    if not math.isfinite(sec_value) or sec_value < 0.0:
+        raise ValueError(f"Invalid seconds value: {timecode_text!r}.")
+    return seconds_to_frames(sec_value, safe_fps)
 
 
 def format_duration_hms(duration_seconds: float) -> str:

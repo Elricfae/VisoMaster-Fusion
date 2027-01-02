@@ -18,7 +18,6 @@ from app.core.models import (
 )
 from app.core.timecode import (
     format_duration_hms,
-    format_timecode,
     frames_to_seconds,
     seconds_to_frames,
 )
@@ -28,10 +27,12 @@ from app.media.timeline_ops import (
     resolve_clip_at_frame,
     resolve_clip_fps,
     resolve_effective_fps,
+    total_timeline_frames,
 )
 from app.ui.widgets.responsive_layout import FlowLayout, fit_spinbox_to_text
 from app.ui.widgets.timeline_canvas import TimelineCanvas
 from app.ui.widgets.timeline_lane import TimelineLaneWidget
+from app.ui.widgets.timeline_seek_widgets import SeekFrameSpinBox, TimecodeSeekEdit
 from app.ui.widgets.timeline_transitions import TRANSITION_MENU_PRESETS
 
 
@@ -361,9 +362,13 @@ class TimelinePanel(QtWidgets.QWidget):
         self._volume_btn.volume_changed.connect(self._on_audio_volume_changed)
         self._transport_layout.addWidget(self._volume_btn)
 
-        self._timecode_label = QtWidgets.QLabel("00:00:00:00")
-        self._timecode_label.setProperty("role", "mono")
-        self._transport_layout.addWidget(self._timecode_label)
+        self._frame_seek_spin = SeekFrameSpinBox(self)
+        self._frame_seek_spin.seek_requested.connect(self._on_transport_seek_requested)
+        self._transport_layout.addWidget(self._frame_seek_spin)
+
+        self._timecode_edit = TimecodeSeekEdit(self)
+        self._timecode_edit.seek_requested.connect(self._on_transport_seek_requested)
+        self._transport_layout.addWidget(self._timecode_edit)
 
         self._fps_label = QtWidgets.QLabel("30 fps")
         self._fps_label.setProperty("role", "mono")
@@ -618,6 +623,8 @@ class TimelinePanel(QtWidgets.QWidget):
     def apply_theme_tokens(self, theme_tokens: ThemeTokens) -> None:
         self.preview_lane.apply_theme_tokens(theme_tokens)
         self.editor_lane.apply_theme_tokens(theme_tokens)
+        self._frame_seek_spin.fit_to_range()
+        self._timecode_edit.fit_to_font()
         self._fit_duration_widgets()
 
     def set_max_zoom_visible_frames(self, visible_frames: int) -> None:
@@ -653,15 +660,13 @@ class TimelinePanel(QtWidgets.QWidget):
         self._editor_target_btn.blockSignals(False)
         self.preview_lane.set_active(target == "preview")
         self.editor_lane.set_active(target == "editor")
-        self._refresh_transport_readouts()
+        self._refresh_transport_readouts(force=True)
 
     def set_playing_state(self, is_playing: bool) -> None:
         self._play_btn.blockSignals(True)
         self._play_btn.setChecked(is_playing)
         self._play_btn.setText("⏸ Pause" if is_playing else "▶ Play")
         self._play_btn.blockSignals(False)
-        self.preview_lane.set_playback_active(is_playing)
-        self.editor_lane.set_playback_active(is_playing)
 
     def set_playhead_frame(self, target: str, frame_index: int) -> None:
         lane_target: TimelineTarget = "preview" if target == "preview" else "editor"
@@ -819,16 +824,39 @@ class TimelinePanel(QtWidgets.QWidget):
         self._toggle_preview_btn.setText("▾ Preview" if expanded else "▸ Preview")
         self.preview_visibility_changed.emit(expanded)
 
-    def _refresh_transport_readouts(self) -> None:
+    def _refresh_transport_readouts(self, *, force: bool = False) -> None:
         target = self._active_target
         frame = self._playhead_by_target.get(target, 0)
         fps = self._sequence_fps_by_target.get(target, 30.0)
-        self._timecode_label.setText(format_timecode(frame, fps))
+        clips = self._preview_clips if target == "preview" else self._editor_clips
+        has_clips = bool(clips)
+        max_frame = max(0, total_timeline_frames(clips) - 1) if has_clips else 0
+        self._frame_seek_spin.sync_state(
+            frame, max_frame, enabled=has_clips, force=force
+        )
+        self._timecode_edit.sync_state(
+            frame, fps, max_frame, enabled=has_clips, force=force
+        )
         fps_text, fps_tip = self._fps_display_by_target.get(
             target, ("30 fps", "Timeline rate: 30.00 fps")
         )
         self._fps_label.setText(fps_text)
         self._fps_label.setToolTip(fps_tip)
+
+    def _on_transport_seek_requested(self, frame_index: int) -> None:
+        clips = (
+            self._preview_clips
+            if self._active_target == "preview"
+            else self._editor_clips
+        )
+        if not clips:
+            return
+        max_frame = max(0, total_timeline_frames(clips) - 1)
+        clamped = max(0, min(max_frame, int(frame_index)))
+        if self._active_target == "preview":
+            self._on_preview_scrubbed(clamped)
+        else:
+            self._on_editor_scrubbed(clamped)
 
     def _on_play_toggled(self, playing: bool) -> None:
         self._play_btn.setText("⏸ Pause" if playing else "▶ Play")

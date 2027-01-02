@@ -220,6 +220,27 @@ class TimelineStorageMixin:
             return None
         return int(row["frame_index"]), bytes(row["image_blob"])
 
+    def get_cached_thumbnails_range(
+        self,
+        asset_id: str,
+        width: int,
+        min_frame: int,
+        max_frame: int,
+    ) -> list[tuple[int, bytes]]:
+        """Return all cached ``(frame_index, image_blob)`` rows in ``[min_frame, max_frame]``."""
+        low_frame = max(0, int(min_frame))
+        high_frame = max(low_frame, int(max_frame))
+        with self._db.read_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT frame_index, image_blob FROM thumbnail_cache
+                WHERE asset_id = ? AND width = ? AND frame_index BETWEEN ? AND ?
+                ORDER BY frame_index ASC
+                """,
+                (asset_id, int(width), low_frame, high_frame),
+            ).fetchall()
+        return [(int(row["frame_index"]), bytes(row["image_blob"])) for row in rows]
+
     def put_cached_thumbnail(
         self, asset_id: str, frame_index: int, width: int, image_blob: bytes
     ) -> None:
