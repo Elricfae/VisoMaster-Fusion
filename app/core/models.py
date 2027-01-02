@@ -41,6 +41,26 @@ class DomainModel(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
 
+class UiLayoutState(DomainModel):
+    """Persisted window geometry, dock reductions, and panel layout preferences."""
+
+    window_geometry_b64: str | None = None
+    window_maximized: bool = False
+    dock_state_b64: str | None = None
+    reduced_docks: dict[str, list[list[str]]] = Field(default_factory=dict)
+    viewport_auto_fit: bool = True
+    viewport_split_compare: bool = False
+    timeline_preview_expanded: bool = True
+    timeline_splitter_sizes: list[int] = Field(default_factory=list)
+    media_card_size: str = "Medium"
+    media_card_custom_width: int | None = None
+    media_group_by_folder: bool = False
+    media_sort_mode: str = "Name"
+    media_sort_descending: bool = False
+    persons_card_size: str = "Medium"
+    persons_card_custom_width: int | None = None
+
+
 class ProjectSettings(DomainModel):
     """Top-level configuration and serialized UI layout stored inside a ``.viso`` project."""
 
@@ -49,6 +69,7 @@ class ProjectSettings(DomainModel):
     canvas_height: int = 1080
     frames_per_second: float = 30.0
     ui_layout_b64: str | None = None
+    ui_layout_state: UiLayoutState | None = None
 
 
 class MediaAsset(DomainModel):

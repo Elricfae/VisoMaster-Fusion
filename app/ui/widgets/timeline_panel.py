@@ -650,6 +650,19 @@ class TimelinePanel(QtWidgets.QWidget):
     def is_preview_expanded(self) -> bool:
         return not self.preview_lane.isHidden()
 
+    def export_splitter_sizes(self) -> list[int]:
+        """Return current vertical splitter sizes for layout persistence."""
+        return [int(v) for v in self._splitter.sizes() if int(v) > 0]
+
+    def restore_splitter_sizes(self, sizes: Sequence[int]) -> None:
+        """Restore vertical splitter sizes when both lanes are expanded."""
+        if (
+            self.is_preview_expanded()
+            and len(sizes) == 2
+            and all(int(s) > 0 for s in sizes)
+        ):
+            self._splitter.setSizes([int(sizes[0]), int(sizes[1])])
+
     def set_active_target(self, target: TimelineTarget) -> None:
         self._active_target = target
         self._preview_target_btn.blockSignals(True)

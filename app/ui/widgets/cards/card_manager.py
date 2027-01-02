@@ -93,6 +93,19 @@ class CardManager(QtCore.QObject):
         """Return ``16:9`` widescreen or ``1:1`` square layout mode."""
         return self._layout_mode
 
+    def export_size_state(self) -> tuple[str, int | None]:
+        """Return ``(preset_label, custom_width_px_or_none)`` for layout persistence."""
+        return self._current_preset.value, self._custom_width_px
+
+    def restore_size_state(
+        self, preset_label: str, custom_width: int | None = None
+    ) -> None:
+        """Restore either a custom Ctrl+Wheel width or a named size preset."""
+        if custom_width is not None and int(custom_width) > 0:
+            self.apply_custom_width(int(custom_width))
+        else:
+            self.set_size_by_label(preset_label)
+
     def _configure_list_widget(self) -> None:
         """Apply smooth wrapped IconMode settings and attach ``MediaCardDelegate``."""
         lw = self._list_widget

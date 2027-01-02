@@ -32,6 +32,7 @@ _POLL_INTERVAL_MS = 120
 _HOVER_HYSTERESIS_PX = 8
 _MIN_VIEWPORT_WIDTH_PX = 240
 _OVERLAY_SIZES_PREF_KEY = "overlay_panel_sizes"
+_OVERLAY_PINNED_PREF_KEY = "overlay_pinned_edges"
 
 _EDGE_TITLES: dict[str, str] = {
     "left": "Media & Persons",
@@ -179,6 +180,11 @@ class FullscreenOverlayController(QtCore.QObject):
                 reduced_strip=reduced_strip,
             )
 
+        for pinned_edge in self._load_saved_pinned_edges():
+            slot = self._slots.get(pinned_edge)
+            if slot is not None:
+                slot.drawer.set_pinned(True)
+
     @property
     def is_active(self) -> bool:
         """Return ``True`` while fullscreen mouseover overlay mode is active."""
@@ -230,6 +236,30 @@ class FullscreenOverlayController(QtCore.QObject):
         """Persist current custom overlay drawer dimensions into ``app_prefs``."""
         if self._app_repo is not None:
             self._app_repo.set_pref(_OVERLAY_SIZES_PREF_KEY, dict(self._custom_sizes))
+
+    def _load_saved_pinned_edges(self) -> list[str]:
+        """Load persisted pinned overlay drawer edges from ``app_prefs``."""
+        if self._app_repo is None:
+            return []
+        raw = self._app_repo.get_pref(_OVERLAY_PINNED_PREF_KEY, [])
+        if not isinstance(raw, list):
+            return []
+        return [
+            str(edge)
+            for edge in raw
+            if isinstance(edge, str) and edge in ("left", "right", "bottom", "top")
+        ]
+
+    def _persist_pinned_edges(self) -> None:
+        """Persist which fullscreen overlay drawers are pinned into ``app_prefs``."""
+        if self._app_repo is None:
+            return
+        pinned = [
+            edge
+            for edge in ("left", "right", "bottom", "top")
+            if self._slots[edge].drawer.is_pinned
+        ]
+        self._app_repo.set_pref(_OVERLAY_PINNED_PREF_KEY, pinned)
 
     def _inner_viewport_widget(self) -> QtWidgets.QWidget | None:
         if isinstance(self._viewport_host, QtWidgets.QAbstractScrollArea):
@@ -916,6 +946,7 @@ class FullscreenOverlayController(QtCore.QObject):
                         strip.hide()
 
     def _on_pin_toggled(self, edge_name: str, pinned: bool) -> None:
+        self._persist_pinned_edges()
         if not self._is_active:
             return
         self._last_inside_time[edge_name] = time.monotonic()

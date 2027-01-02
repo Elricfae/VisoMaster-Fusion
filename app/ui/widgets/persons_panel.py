@@ -98,6 +98,16 @@ class PersonsPanel(QtWidgets.QWidget):
         """Sync square card colors live with ``ThemeManager``."""
         self.card_manager.set_theme_tokens(theme_tokens)
 
+    def export_layout_state(self) -> tuple[str, int | None]:
+        """Return ``(preset_label, custom_width_px_or_none)`` for layout persistence."""
+        return self.card_manager.export_size_state()
+
+    def restore_layout_state(
+        self, card_size: str = "Medium", custom_width: int | None = None
+    ) -> None:
+        """Restore persisted 1:1 Persons card sizing."""
+        self.card_manager.restore_size_state(card_size, custom_width)
+
     def set_persons(self, persons: Sequence[PersonRecord]) -> None:
         """Rebuild 1:1 Person cards from persisted ``PersonRecord`` entries."""
         self._persons_by_id = {person.id: person for person in persons}

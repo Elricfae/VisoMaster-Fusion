@@ -10,7 +10,7 @@ from typing import Literal
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app import APP_NAME, get_app_version
-from app.core.models import AppSettings, ThemeRecord, ThemeTokens
+from app.core.models import AppSettings, ThemeRecord, ThemeTokens, UiLayoutState
 from app.core.paths import (
     get_settings_dir,
     get_workspaces_dir,
@@ -73,6 +73,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._provider_actions: dict[str, QtGui.QAction] = {}
         self._db_inspector_dialog: DatabaseInspectorDialog | None = None
         self._skip_layout_save_on_close = False
+        self._want_maximized = False
 
         self._build_viewport_and_docks()
         self.playback = PlaybackController(
@@ -108,6 +109,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playback.export_finished.connect(self._sync_inspector_export_state)
 
         self._build_menus_and_toolbar()
+        self._default_ui_state = self.saveState()
         self.open_project(initial_project_path)
 
     def _build_viewport_and_docks(self) -> None:
@@ -363,7 +365,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self._fit_view_action.setChecked(bool(enabled))
         self._fit_view_action.blockSignals(False)
 
+    def show_initial(self) -> None:
+        """Show the main window honoring its restored normal or maximized state."""
+        if self._want_maximized:
+            self.showMaximized()
+        else:
+            self.show()
+        self._floating_manager.promote_existing_floating_docks()
+
     def open_project(self, project_path: Path) -> None:
+        current_repo = self.controller.project_repo
+        if current_repo is not None and not self._skip_layout_save_on_close:
+            try:
+                is_different = (
+                    current_repo.db_path.resolve() != Path(project_path).resolve()
+                )
+            except OSError:
+                is_different = str(current_repo.db_path) != str(project_path)
+            if is_different:
+                self._save_ui_layout()
         self.controller.open_project(project_path)
 
     def apply_app_settings(self, updated_settings: AppSettings) -> None:
@@ -403,22 +423,100 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.apply_app_settings(updated)
 
-    def _on_project_opened(self, project_name: str, ui_layout_b64: str | None) -> None:
-        self._skip_layout_save_on_close = False
-        self.setWindowTitle(f"{APP_NAME} {get_app_version()} — {project_name}")
-        if (
-            self._db_inspector_dialog is not None
-            and self.controller.project_repo is not None
-        ):
-            self._db_inspector_dialog.set_active_workspace(
-                self.controller.project_repo.db_path
-            )
-        if ui_layout_b64:
-            self.restoreState(base64.b64decode(ui_layout_b64))
+    def _ensure_window_on_screen(self) -> None:
+        """Re-center the main window on primary screen if restored off-screen."""
+        screens = QtGui.QGuiApplication.screens()
+        if not screens:
+            return
+        frame = self.frameGeometry()
+        if any(screen.availableGeometry().intersects(frame) for screen in screens):
+            return
+        primary = QtGui.QGuiApplication.primaryScreen() or screens[0]
+        avail = primary.availableGeometry()
+        width = min(self.width(), max(640, avail.width() - 80))
+        height = min(self.height(), max(480, avail.height() - 80))
+        self.resize(width, height)
+        self.move(
+            avail.x() + max(0, (avail.width() - width) // 2),
+            avail.y() + max(0, (avail.height() - height) // 2),
+        )
+
+    def _restore_ui_layout_state(
+        self, layout_state: UiLayoutState | None, legacy_dock_b64: str | None
+    ) -> None:
+        """Restore window geometry, maximized state, dock layout, rails, and panel prefs."""
+        if layout_state is not None and layout_state.window_geometry_b64:
+            try:
+                self.restoreGeometry(base64.b64decode(layout_state.window_geometry_b64))
+                self._ensure_window_on_screen()
+            except Exception:
+                pass
+
+        want_max = bool(
+            (layout_state is not None and layout_state.window_maximized)
+            or bool(self.windowState() & QtCore.Qt.WindowState.WindowMaximized)
+        )
+        self._want_maximized = want_max
+        if self.isVisible():
+            if want_max:
+                self.showMaximized()
+            elif self.isMaximized():
+                self.showNormal()
+
+        dock_b64 = (
+            layout_state.dock_state_b64
+            if layout_state is not None and layout_state.dock_state_b64
+            else legacy_dock_b64
+        )
+        if dock_b64:
+            try:
+                self.restoreState(base64.b64decode(dock_b64))
+            except Exception:
+                pass
             self._dock_reducer.reconcile_after_restore_state()
+            if layout_state is not None and layout_state.reduced_docks:
+                self._dock_reducer.restore_reduced_state(layout_state.reduced_docks)
             self._floating_manager.promote_existing_floating_docks()
         else:
             self._schedule_fit_timeline_dock()
+
+        if layout_state is not None:
+            self.viewport.set_auto_fit(layout_state.viewport_auto_fit)
+            self._split_action.setChecked(layout_state.viewport_split_compare)
+            self.timeline_panel.set_preview_expanded(
+                layout_state.timeline_preview_expanded
+            )
+            if layout_state.timeline_splitter_sizes:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda sizes=list(
+                        layout_state.timeline_splitter_sizes
+                    ): self.timeline_panel.restore_splitter_sizes(sizes),
+                )
+            self.media_panel.restore_layout_state(
+                card_size=layout_state.media_card_size,
+                custom_width=layout_state.media_card_custom_width,
+                group_by_folder=layout_state.media_group_by_folder,
+                sort_mode=layout_state.media_sort_mode,
+                sort_descending=layout_state.media_sort_descending,
+            )
+            self.persons_panel.restore_layout_state(
+                card_size=layout_state.persons_card_size,
+                custom_width=layout_state.persons_card_custom_width,
+            )
+
+    def _on_project_opened(self, project_name: str, ui_layout_b64: str | None) -> None:
+        self._skip_layout_save_on_close = False
+        self.setWindowTitle(f"{APP_NAME} {get_app_version()} — {project_name}")
+        layout_state: UiLayoutState | None = None
+        if self.controller.project_repo is not None:
+            loaded_settings = self.controller.project_repo.load_settings()
+            layout_state = loaded_settings.ui_layout_state
+            if self._db_inspector_dialog is not None:
+                self._db_inspector_dialog.set_active_workspace(
+                    self.controller.project_repo.db_path
+                )
+        self._restore_ui_layout_state(layout_state, ui_layout_b64)
 
     def _schedule_fit_timeline_dock(self, *_args: object) -> None:
         QtCore.QTimer.singleShot(0, self.fit_timeline_dock_height)
@@ -500,8 +598,35 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._skip_layout_save_on_close = False
         settings = repo.load_settings()
-        raw_state = bytes(self.saveState().data())
-        settings.ui_layout_b64 = base64.b64encode(raw_state).decode("ascii")
+        dock_b64 = base64.b64encode(bytes(self.saveState().data())).decode("ascii")
+        geom_b64 = base64.b64encode(bytes(self.saveGeometry().data())).decode("ascii")
+        is_maximized = bool(self.windowState() & QtCore.Qt.WindowState.WindowMaximized)
+        media_layout = self.media_panel.export_layout_state()
+        persons_size, persons_custom_w = self.persons_panel.export_layout_state()
+
+        layout_state = UiLayoutState(
+            window_geometry_b64=geom_b64,
+            window_maximized=is_maximized,
+            dock_state_b64=dock_b64,
+            reduced_docks=self._dock_reducer.export_reduced_state(),
+            viewport_auto_fit=self.viewport.auto_fit_enabled,
+            viewport_split_compare=self._split_action.isChecked(),
+            timeline_preview_expanded=self.timeline_panel.is_preview_expanded(),
+            timeline_splitter_sizes=self.timeline_panel.export_splitter_sizes(),
+            media_card_size=str(media_layout["media_card_size"]),
+            media_card_custom_width=(
+                int(media_layout["media_card_custom_width"])
+                if isinstance(media_layout["media_card_custom_width"], int)
+                else None
+            ),
+            media_group_by_folder=bool(media_layout["media_group_by_folder"]),
+            media_sort_mode=str(media_layout["media_sort_mode"]),
+            media_sort_descending=bool(media_layout["media_sort_descending"]),
+            persons_card_size=persons_size,
+            persons_card_custom_width=persons_custom_w,
+        )
+        settings.ui_layout_b64 = dock_b64
+        settings.ui_layout_state = layout_state
         repo.save_settings(settings)
 
     def _on_new_project(self) -> None:
@@ -595,11 +720,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self.controller.project_repo is not None
                 else None
             )
+            saved_geo = self._app_repo.get_pref("db_inspector_geometry_b64")
             dialog = DatabaseInspectorDialog(
                 app_db_path=self._app_repo.db_path,
                 active_workspace_path=active_ws,
                 is_export_running_fn=lambda: self.controller.is_export_in_progress,
                 parent=self,
+                initial_geometry_b64=str(saved_geo)
+                if isinstance(saved_geo, str) and saved_geo
+                else None,
             )
             dialog.settings_db_modified.connect(
                 self._on_settings_db_modified_externally
@@ -609,6 +738,9 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             dialog.open_workspace_requested.connect(self.open_project)
             dialog.ui_layout_reset.connect(self._on_workspace_ui_layout_reset)
+            dialog.geometry_saved.connect(
+                lambda b64: self._app_repo.set_pref("db_inspector_geometry_b64", b64)
+            )
             self._db_inspector_dialog = dialog
         self._db_inspector_dialog.show_mode(mode)
         return self._db_inspector_dialog
@@ -616,6 +748,36 @@ class MainWindow(QtWidgets.QMainWindow):
     def _sync_inspector_export_state(self, *_args: object) -> None:
         if self._db_inspector_dialog is not None:
             self._db_inspector_dialog.sync_export_state()
+
+    def reset_default_ui_layout(self) -> None:
+        """Restore the default dock layout and panel layout defaults live."""
+        if self.overlay_controller.is_active:
+            self.overlay_controller.exit_fullscreen()
+        self._want_maximized = False
+        primary_docks = (
+            self._media_dock,
+            self._persons_dock,
+            self._pipeline_dock,
+            self._export_dock,
+            self._settings_dock,
+            self._timeline_dock,
+        )
+        for dock in primary_docks:
+            if self._dock_reducer.is_dock_reduced(dock):
+                self._dock_reducer.restore_dock(dock)
+            if dock.isFloating():
+                dock.setFloating(False)
+        self.restoreState(self._default_ui_state)
+        for dock in primary_docks:
+            dock.show()
+        self._pipeline_dock.raise_()
+        self._dock_reducer.reconcile_after_restore_state()
+        self.viewport.set_auto_fit(True)
+        self._split_action.setChecked(False)
+        self.timeline_panel.set_preview_expanded(True)
+        self.media_panel.restore_layout_state()
+        self.persons_panel.restore_layout_state()
+        self._schedule_fit_timeline_dock()
 
     def _on_workspace_ui_layout_reset(self, reset_path: Path) -> None:
         repo = self.controller.project_repo
@@ -626,7 +788,9 @@ class MainWindow(QtWidgets.QMainWindow):
         except OSError:
             same = str(reset_path) == str(repo.db_path)
         if same:
+            self.reset_default_ui_layout()
             self._skip_layout_save_on_close = True
+            self.statusBar().showMessage("Restored default UI dock layout")
 
     def _on_settings_db_modified_externally(self) -> None:
         reloaded_settings = self._app_repo.load_app_settings()

@@ -88,5 +88,5 @@ def run_application(
         executor=executor,
         initial_project_path=initial_project,
     )
-    window.show()
+    window.show_initial()
     return int(qt_app.exec())

@@ -14,7 +14,7 @@ from functools import partial
 import logging
 import sys
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
 logger = logging.getLogger(__name__)
@@ -137,12 +137,30 @@ class FloatingDockWindowManager(QtCore.QObject):
             # Apply Win32 WS_EX_APPWINDOW before show() so Explorer registers a taskbar box.
             _apply_win32_taskbar_style(int(dock.winId()))
             if saved_geo.isValid() and saved_geo.width() > 0 and saved_geo.height() > 0:
-                dock.setGeometry(saved_geo)
+                clamped_geo = self._ensure_rect_on_screen(saved_geo)
+                dock.setGeometry(clamped_geo)
             if was_visible:
                 dock.show()
                 dock.raise_()
         finally:
             self._promoting.discard(dock)
+
+    @staticmethod
+    def _ensure_rect_on_screen(rect: QtCore.QRect) -> QtCore.QRect:
+        """Keep a restored floating dock visible if its former monitor is disconnected."""
+        screens = QtGui.QGuiApplication.screens()
+        if not screens:
+            return rect
+        for screen in screens:
+            if screen.availableGeometry().intersects(rect):
+                return rect
+        primary = QtGui.QGuiApplication.primaryScreen() or screens[0]
+        avail = primary.availableGeometry()
+        width = min(rect.width(), max(240, avail.width() - 80))
+        height = min(rect.height(), max(180, avail.height() - 80))
+        x = avail.x() + max(0, (avail.width() - width) // 2)
+        y = avail.y() + max(0, (avail.height() - height) // 2)
+        return QtCore.QRect(x, y, width, height)
 
     def promote_existing_floating_docks(self) -> None:
         """Promote any docks already floating (e.g. after ``MainWindow.restoreState``)."""

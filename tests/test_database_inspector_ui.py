@@ -115,10 +115,16 @@ def test_database_inspector_dialog_readonly_edit_and_export(
     dialog.settings_db_modified.connect(lambda: settings_signals.append(True))
     dialog.workspace_db_modified.connect(workspace_signals.append)
 
-    # Defaults to Read-Only
+    # Defaults to Read-Only, while safe Maintenance buttons remain clickable
     assert dialog.edit_mode_enabled is False
     assert dialog._apply_btn.isEnabled() is False
     assert dialog._delete_row_btn.isEnabled() is False
+    assert dialog._reset_layout_btn.isEnabled() is True
+    assert dialog._clear_thumbs_btn.isEnabled() is True
+    assert dialog._vacuum_btn.isEnabled() is True
+    assert "ui_layout_b64" in dialog._reset_layout_btn.toolTip()
+    assert "thumbnail_cache" in dialog._clear_thumbs_btn.toolTip()
+    assert "VACUUM" in dialog._vacuum_btn.toolTip()
 
     # Switch to Settings tab, select app_prefs -> app_settings -> value_json
     dialog.show_mode("settings")
@@ -191,10 +197,14 @@ def test_database_inspector_dialog_readonly_edit_and_export(
     proj_repo.save_settings(
         ProjectSettings(name="Original Name", ui_layout_b64="ZmFrZQ==")
     )
+    dialog.set_edit_mode(False)
     dialog.refresh()
-    dialog._on_reset_ui_layout()
+    assert dialog._reset_layout_btn.isEnabled() is True
+    assert dialog._clear_thumbs_btn.isEnabled() is True
+    assert dialog._on_reset_ui_layout(confirm=False) is True
     assert reset_signals == [ws_db]
     assert proj_repo.load_settings().ui_layout_b64 is None
+    assert dialog._on_clear_thumbnail_cache(confirm=False) == 0
 
     # Readable JSON export
     dump_path = tmp_path / "workspace_dump.json"
@@ -280,14 +290,119 @@ def test_main_window_database_menu_and_live_sync(
         assert window.export_panel.default_output_dir == custom_recordings
         assert window.viewport.default_output_dir == custom_recordings
 
-        # Resetting UI layout via inspector prevents closeEvent from overwriting ui_layout_b64
+        # Resetting UI layout restores hidden docks live and prevents closeEvent overwrite
+        window.show()
+        qt_app.processEvents()
+        window._media_dock.hide()
+        assert window._media_dock.isHidden() is True
         repo = window.controller.project_repo
         assert repo is not None
         repo.save_settings(
             repo.load_settings().model_copy(update={"ui_layout_b64": None})
         )
         window._on_workspace_ui_layout_reset(ws_db)
+        assert window._media_dock.isHidden() is False
     finally:
         window.close()
 
-    assert ProjectRepository(ws_db).load_settings().ui_layout_b64 is None
+    saved_after_reset = ProjectRepository(ws_db).load_settings()
+    assert saved_after_reset.ui_layout_b64 is None
+    assert saved_after_reset.ui_layout_state is None
+
+
+def test_main_window_persists_full_layout_maximized_rails_and_panels(
+    qt_app: QtWidgets.QApplication, tmp_path: Path
+) -> None:
+    app_db = tmp_path / "settings" / "app_data.db"
+    ws_a = tmp_path / "workspaces" / "workspace_a.viso"
+    ws_b = tmp_path / "workspaces" / "workspace_b.viso"
+    themes_dir = tmp_path / "themes"
+
+    app_repo = AppRepository(app_db)
+    app_settings = AppSettings(execution_provider="cpu")
+    app_repo.save_app_settings(app_settings)
+
+    theme_manager = ThemeManager(
+        qt_app, app_repo, theme_store=ThemeStore(themes_dir=themes_dir)
+    )
+    registry = ModuleRegistry(modules_root=tmp_path / "empty_modules")
+    runtime = BackendRuntime(preferred_provider="cpu")
+    executor = PipelineExecutor(registry=registry, runtime=runtime)
+
+    window1 = MainWindow(
+        app_repo=app_repo,
+        app_settings=app_settings,
+        theme_manager=theme_manager,
+        registry=registry,
+        runtime=runtime,
+        executor=executor,
+        initial_project_path=ws_a,
+    )
+    try:
+        window1.showMaximized()
+        qt_app.processEvents()
+
+        # Customize dock rails, overlay pin, viewport, timeline, media, and persons layout
+        window1._dock_reducer.reduce_dock(window1._media_dock)
+        assert window1._dock_reducer.is_dock_reduced(window1._media_dock) is True
+        window1.overlay_controller._slots["left"].drawer.set_pinned(True)
+        window1.viewport.set_auto_fit(False)
+        window1._split_action.setChecked(True)
+        window1.timeline_panel.set_preview_expanded(False)
+        window1.media_panel.restore_layout_state(
+            card_size="Small",
+            custom_width=132,
+            group_by_folder=True,
+            sort_mode="File Date",
+            sort_descending=True,
+        )
+        window1.persons_panel.restore_layout_state(card_size="Large")
+
+        # Switching to ws_b automatically saves ws_a's layout first
+        window1.open_project(ws_b)
+    finally:
+        window1.close()
+
+    saved_a = ProjectRepository(ws_a).load_settings()
+    assert saved_a.ui_layout_state is not None
+    assert saved_a.ui_layout_state.window_geometry_b64
+    assert saved_a.ui_layout_state.window_maximized is True
+    assert saved_a.ui_layout_state.reduced_docks == {"left": [["dock_media"]]}
+    assert saved_a.ui_layout_state.viewport_auto_fit is False
+    assert saved_a.ui_layout_state.viewport_split_compare is True
+    assert saved_a.ui_layout_state.timeline_preview_expanded is False
+    assert saved_a.ui_layout_state.media_card_custom_width == 132
+    assert saved_a.ui_layout_state.media_group_by_folder is True
+    assert saved_a.ui_layout_state.media_sort_mode == "File Date"
+    assert saved_a.ui_layout_state.media_sort_descending is True
+    assert saved_a.ui_layout_state.persons_card_size == "Large"
+    assert app_repo.get_pref("overlay_pinned_edges") == ["left"]
+
+    # Re-open ws_a in a brand-new MainWindow instance and verify everything restores!
+    window2 = MainWindow(
+        app_repo=app_repo,
+        app_settings=app_settings,
+        theme_manager=theme_manager,
+        registry=registry,
+        runtime=runtime,
+        executor=executor,
+        initial_project_path=ws_a,
+    )
+    try:
+        assert window2._want_maximized is True
+        window2.show_initial()
+        qt_app.processEvents()
+        assert window2.isMaximized() is True
+        assert window2._dock_reducer.is_dock_reduced(window2._media_dock) is True
+        assert window2.overlay_controller._slots["left"].drawer.is_pinned is True
+        assert window2.viewport.auto_fit_enabled is False
+        assert window2._split_action.isChecked() is True
+        assert window2.timeline_panel.is_preview_expanded() is False
+        media_state = window2.media_panel.export_layout_state()
+        assert media_state["media_card_custom_width"] == 132
+        assert media_state["media_group_by_folder"] is True
+        assert media_state["media_sort_mode"] == "File Date"
+        assert media_state["media_sort_descending"] is True
+        assert window2.persons_panel.export_layout_state() == ("Large", None)
+    finally:
+        window2.close()

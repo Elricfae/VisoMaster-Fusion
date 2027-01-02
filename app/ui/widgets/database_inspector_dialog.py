@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 from collections.abc import Callable
@@ -87,6 +88,7 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
     workspace_db_modified = QtCore.Signal(object)
     open_workspace_requested = QtCore.Signal(object)
     ui_layout_reset = QtCore.Signal(object)
+    geometry_saved = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -95,6 +97,7 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
         is_export_running_fn: Callable[[], bool] | None = None,
         parent: QtWidgets.QWidget | None = None,
         workspaces_dir: Path | None = None,
+        initial_geometry_b64: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Database Inspector")
@@ -130,6 +133,11 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
         self._loading_editor = False
 
         self._build_ui()
+        if initial_geometry_b64:
+            try:
+                self.restoreGeometry(base64.b64decode(initial_geometry_b64))
+            except Exception:
+                pass
         self._populate_workspace_combo(select_path=self._active_workspace_path)
         self._load_current_database()
 
@@ -340,23 +348,33 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
 
         self._reset_layout_btn = QtWidgets.QPushButton("Reset UI Layout", maint_box)
         self._reset_layout_btn.setToolTip(
-            "Clear stored dock layout (ui_layout_b64) in project_meta.settings"
+            "Clears the saved window & dock arrangement (ui_layout_b64) in "
+            "project_meta.settings and immediately restores the default panel "
+            "layout when this workspace is active."
         )
-        self._reset_layout_btn.clicked.connect(self._on_reset_ui_layout)
+        self._reset_layout_btn.clicked.connect(
+            lambda _checked=False: self._on_reset_ui_layout(confirm=True)
+        )
         maint_layout.addWidget(self._reset_layout_btn)
 
         self._clear_thumbs_btn = QtWidgets.QPushButton(
             "Clear Thumbnail Cache", maint_box
         )
         self._clear_thumbs_btn.setToolTip(
-            "Delete cached timeline thumbnails in thumbnail_cache to free space"
+            "Deletes all cached video/image preview thumbnails from the "
+            "thumbnail_cache table to free space or fix stale previews. "
+            "Thumbnails regenerate automatically as needed."
         )
-        self._clear_thumbs_btn.clicked.connect(self._on_clear_thumbnail_cache)
+        self._clear_thumbs_btn.clicked.connect(
+            lambda _checked=False: self._on_clear_thumbnail_cache(confirm=True)
+        )
         maint_layout.addWidget(self._clear_thumbs_btn)
 
         self._vacuum_btn = QtWidgets.QPushButton("Compact DB (VACUUM)", maint_box)
         self._vacuum_btn.setToolTip(
-            "Checkpoint WAL and run SQLite VACUUM to reclaim unused space"
+            "Flushes the SQLite WAL journal and rebuilds the database file "
+            "locally on disk (VACUUM) to reclaim unused space after deleting "
+            "rows or clearing thumbnails."
         )
         self._vacuum_btn.clicked.connect(self._on_vacuum_db)
         maint_layout.addWidget(self._vacuum_btn)
@@ -1002,12 +1020,8 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
 
         self._reset_layout_btn.setVisible(is_workspace_db)
         self._clear_thumbs_btn.setVisible(is_workspace_db)
-        self._reset_layout_btn.setEnabled(
-            is_workspace_db and self._edit_mode and not export_blocking
-        )
-        self._clear_thumbs_btn.setEnabled(
-            is_workspace_db and self._edit_mode and not export_blocking
-        )
+        self._reset_layout_btn.setEnabled(is_workspace_db and not export_blocking)
+        self._clear_thumbs_btn.setEnabled(is_workspace_db and not export_blocking)
         self._vacuum_btn.setEnabled(has_db and not export_blocking)
 
         selection = self._selected_record_and_column()
@@ -1165,41 +1179,68 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
 
     # --- Maintenance & Utility Actions ----------------------------------------
 
-    def _on_reset_ui_layout(self) -> None:
-        if (
-            self._current_db_path is None
-            or not self._edit_mode
-            or self._is_active_export_blocking()
-        ):
-            return
+    def _on_reset_ui_layout(self, *, confirm: bool = True) -> bool:
+        if self._current_db_path is None or self._is_active_export_blocking():
+            return False
+        if confirm:
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Reset UI Layout",
+                f"Reset the saved UI dock layout for '{self._current_db_path.name}'?\n\n"
+                "This clears ui_layout_b64 in project_meta.settings and immediately "
+                "restores the default panel layout if this workspace is open.",
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
         try:
             changed = self._service.reset_workspace_ui_layout(self._current_db_path)
         except (sqlite3.Error, OSError, ValueError) as exc:
             self._set_status(f"Reset UI layout failed: {exc}")
-            return
+            return False
         if changed:
             self.ui_layout_reset.emit(self._current_db_path)
-            self._emit_db_modified()
             self._load_current_database(preserve_table=self._current_table)
-            self._set_status(
-                "Cleared stored UI dock layout (takes effect next time workspace opens)"
-            )
+            self._set_status("Reset UI dock layout to default")
+        return changed
 
-    def _on_clear_thumbnail_cache(self) -> None:
-        if (
-            self._current_db_path is None
-            or not self._edit_mode
-            or self._is_active_export_blocking()
-        ):
-            return
+    def _on_clear_thumbnail_cache(self, *, confirm: bool = True) -> int:
+        if self._current_db_path is None or self._is_active_export_blocking():
+            return 0
+        thumb_count = 0
+        if self._overview is not None:
+            for tbl in self._overview.tables:
+                if tbl.name == "thumbnail_cache":
+                    thumb_count = tbl.row_count
+                    break
+        if confirm:
+            count_text = (
+                f"all {thumb_count} cached thumbnail(s)"
+                if thumb_count > 0
+                else "the thumbnail cache"
+            )
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Clear Thumbnail Cache",
+                f"Delete {count_text} from '{self._current_db_path.name}'?\n\n"
+                "Thumbnails will be regenerated automatically when needed.",
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return 0
         try:
             removed = self._service.clear_thumbnail_cache(self._current_db_path)
         except (sqlite3.Error, OSError, ValueError) as exc:
             self._set_status(f"Failed to clear thumbnail cache: {exc}")
-            return
+            return 0
         self._emit_db_modified()
         self._load_current_database(preserve_table=self._current_table)
         self._set_status(f"Cleared {removed} cached thumbnail(s)")
+        return removed
 
     def _on_vacuum_db(self) -> None:
         if self._current_db_path is None or self._is_active_export_blocking():
@@ -1253,3 +1294,8 @@ class DatabaseInspectorDialog(QtWidgets.QDialog):
 
     def _set_status(self, text: str) -> None:
         self._status_label.setText(text)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        encoded = base64.b64encode(bytes(self.saveGeometry().data())).decode("ascii")
+        self.geometry_saved.emit(encoded)
+        super().closeEvent(event)

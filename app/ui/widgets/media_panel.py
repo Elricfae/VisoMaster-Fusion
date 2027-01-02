@@ -173,6 +173,35 @@ class MediaPanel(QtWidgets.QWidget):
         self._confirm_delete_to_trash = bool(confirm_delete_to_trash)
         self.card_manager.set_show_text(show_labels)
 
+    def export_layout_state(self) -> dict[str, object]:
+        """Snapshot card size, folder grouping, and sort order for persistence."""
+        preset_label, custom_w = self.card_manager.export_size_state()
+        state = self.filter_bar.current_state()
+        return {
+            "media_card_size": preset_label,
+            "media_card_custom_width": custom_w,
+            "media_group_by_folder": state.group_by_folder,
+            "media_sort_mode": state.sort_mode,
+            "media_sort_descending": state.sort_descending,
+        }
+
+    def restore_layout_state(
+        self,
+        *,
+        card_size: str = "Medium",
+        custom_width: int | None = None,
+        group_by_folder: bool = False,
+        sort_mode: str = "Name",
+        sort_descending: bool = False,
+    ) -> None:
+        """Restore persisted Media Bin card sizing, grouping, and sort controls."""
+        self.card_manager.restore_size_state(card_size, custom_width)
+        self.filter_bar.apply_layout_state(
+            sort_mode=sort_mode,
+            sort_descending=sort_descending,
+            group_by_folder=group_by_folder,
+        )
+
     def set_assets(self, assets: Sequence[MediaAsset]) -> None:
         self._assets = list(assets)
         self._assets_by_id = {asset.id: asset for asset in self._assets}

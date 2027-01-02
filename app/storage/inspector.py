@@ -969,7 +969,9 @@ class DatabaseInspectorService:
             if row is None:
                 return False
             settings = ProjectSettings.model_validate_json(row["value_json"])
-            updated = settings.model_copy(update={"ui_layout_b64": None})
+            updated = settings.model_copy(
+                update={"ui_layout_b64": None, "ui_layout_state": None}
+            )
             connection.execute(
                 "UPDATE project_meta SET value_json = ? WHERE key = 'settings'",
                 (updated.model_dump_json(),),

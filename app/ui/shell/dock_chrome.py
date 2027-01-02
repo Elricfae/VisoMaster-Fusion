@@ -359,9 +359,12 @@ class DockReduceController(QtCore.QObject):
         side_docks = [
             dock
             for dock in self._dock_order
-            if not dock.isFloating() and self._main_window.dockWidgetArea(dock) == area
+            if not dock.isFloating()
+            and not dock.isHidden()
+            and self._main_window.dockWidgetArea(dock) == area
         ]
         rail_dock = self._side_rail_docks[edge]
+        self._main_window.removeDockWidget(rail_dock)
 
         # Snapshot existing tabified groups before splitDockWidget (which can split a tab).
         tab_groups: list[
@@ -638,13 +641,77 @@ class DockReduceController(QtCore.QObject):
         for title_bar in self._title_bars.values():
             title_bar.set_fullscreen_active(self._fullscreen_active)
 
-    def reconcile_after_restore_state(self) -> None:
-        """Re-anchor outer rails and clean stale chips after ``QMainWindow.restoreState``."""
+    def export_reduced_state(self) -> dict[str, list[list[str]]]:
+        """Serialize currently reduced dock groups per edge by ``objectName``."""
+        exported: dict[str, list[list[str]]] = {}
+        seen: set[QtWidgets.QDockWidget] = set()
+        for dock in self._dock_order:
+            if dock in seen or dock not in self._reduced_edge:
+                continue
+            edge = self._reduced_edge[dock]
+            group = [
+                d
+                for d in self._reduced_groups.get(dock, [dock])
+                if d in self._reduced_edge and self._reduced_edge[d] == edge
+            ]
+            seen.update(group)
+            names = [d.objectName() for d in group if d.objectName()]
+            if names:
+                exported.setdefault(edge, []).append(names)
+        return exported
+
+    def restore_reduced_state(
+        self, reduced_state: dict[str, list[list[str]]]
+    ) -> None:
+        """Restore previously reduced docks onto their collapsed edge rails."""
+        by_name = {
+            dock.objectName(): dock for dock in self._dock_order if dock.objectName()
+        }
         self._updating_docks = True
         try:
-            self.anchor_side_rails()
+            # Clear any existing chips before re-applying saved state.
             for dock in list(self._reduced_edge.keys()):
-                if dock.isVisible():
+                self._reduced_edge.pop(dock, None)
+                self._reduced_groups.pop(dock, None)
+                self._remove_chip_only(dock)
+
+            for edge, groups in reduced_state.items():
+                if edge not in self._rails:
+                    continue
+                for group_names in groups:
+                    docks = [
+                        by_name[name]
+                        for name in group_names
+                        if name in by_name and not by_name[name].isFloating()
+                    ]
+                    if not docks:
+                        continue
+                    for member in docks:
+                        self._reduced_groups[member] = list(docks)
+                        self._reduced_edge[member] = edge
+                        member.hide()
+                        self._add_rail_chip(member, edge)
+
+            for edge in self._rails:
+                self._refresh_rail_visibility(edge)
+        finally:
+            self._updating_docks = False
+
+    def reconcile_after_restore_state(self) -> None:
+        """Re-anchor outer rails if missing and clean stale chips after ``restoreState``."""
+        self._updating_docks = True
+        try:
+            for edge, area in (
+                ("left", Qt.DockWidgetArea.LeftDockWidgetArea),
+                ("right", Qt.DockWidgetArea.RightDockWidgetArea),
+            ):
+                rail_dock = self._side_rail_docks[edge]
+                if rail_dock.isFloating() or (
+                    self._main_window.dockWidgetArea(rail_dock) != area
+                ):
+                    self._anchor_one_side_rail(edge, area)
+            for dock in list(self._reduced_edge.keys()):
+                if not dock.isHidden():
                     self._reduced_edge.pop(dock, None)
                     self._reduced_groups.pop(dock, None)
                     self._remove_chip_only(dock)

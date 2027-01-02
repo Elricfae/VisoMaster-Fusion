@@ -161,6 +161,30 @@ class MediaFilterBar(QtWidgets.QWidget):
             group_by_folder=self.group_btn.isChecked(),
         )
 
+    def apply_layout_state(
+        self,
+        *,
+        sort_mode: str = "Name",
+        sort_descending: bool = False,
+        group_by_folder: bool = False,
+    ) -> None:
+        """Restore persisted sort mode, direction, and folder grouping cleanly."""
+        self._sort_combo.blockSignals(True)
+        idx = self._sort_combo.findText(sort_mode)
+        self._sort_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._sort_combo.blockSignals(False)
+
+        self._direction_btn.blockSignals(True)
+        self._direction_btn.setChecked(bool(sort_descending))
+        self._direction_btn.setText("↓" if sort_descending else "↑")
+        self._direction_btn.blockSignals(False)
+
+        self.group_btn.blockSignals(True)
+        self.group_btn.setChecked(bool(group_by_folder))
+        self.group_btn.blockSignals(False)
+        self.group_toggled.emit(bool(group_by_folder))
+        self.filter_changed.emit()
+
     def reset_filters(self) -> None:
         """Restore type checkboxes and minimum resolution filters to defaults."""
         for widget in (
