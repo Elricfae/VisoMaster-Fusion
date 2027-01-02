@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +58,7 @@ class AppRepository:
             return AppSettings.model_validate(raw_settings)
 
         # Migrate any standalone execution_provider pref written in earlier builds.
-        default_provider = "auto" if sys.platform == "darwin" else "cuda"
+        default_provider = "auto"
         legacy_provider = self.get_pref("execution_provider", default_provider)
         return AppSettings(execution_provider=str(legacy_provider or default_provider))  # type: ignore[arg-type]
 

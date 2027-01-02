@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 from PySide6 import QtCore, QtWidgets
 
-from app.ui.widgets.responsive_layout import FlowLayout
+from app.ui.widgets.responsive_layout import FlowLayout, fit_spinbox_to_text
+from app.ui.widgets.setting_controls import configure_compact_spinbox
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ class MediaFilterBar(QtWidgets.QWidget):
         self._min_w_spin = QtWidgets.QSpinBox()
         self._min_w_spin.setRange(0, 7680)
         self._min_w_spin.setSingleStep(64)
+        configure_compact_spinbox(self._min_w_spin, "7680", min_sample="0000")
         self._min_w_spin.valueChanged.connect(self._emit_filter_changed)
         dims_row.addWidget(self._min_w_spin)
 
@@ -141,12 +143,19 @@ class MediaFilterBar(QtWidgets.QWidget):
         self._min_h_spin = QtWidgets.QSpinBox()
         self._min_h_spin.setRange(0, 4320)
         self._min_h_spin.setSingleStep(64)
+        configure_compact_spinbox(self._min_h_spin, "4320", min_sample="0000")
         self._min_h_spin.valueChanged.connect(self._emit_filter_changed)
         dims_row.addWidget(self._min_h_spin)
+        dims_row.addStretch(1)
         drawer_layout.addLayout(dims_row)
 
         self._drawer.hide()
         root_layout.addWidget(self._drawer)
+
+    def refit_spinboxes(self) -> None:
+        """Re-size filter dimension spinboxes after theme font changes."""
+        fit_spinbox_to_text(self._min_w_spin, "7680", min_sample="0000")
+        fit_spinbox_to_text(self._min_h_spin, "4320", min_sample="0000")
 
     def current_state(self) -> MediaFilterState:
         """Return an immutable snapshot of all active filter and sort controls."""

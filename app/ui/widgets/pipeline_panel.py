@@ -6,9 +6,10 @@ from collections.abc import Sequence
 
 from PySide6 import QtCore, QtWidgets
 
-from app.core.models import PersonRecord, PipelineStageConfig
+from app.core.models import PersonRecord, PipelineStageConfig, ThemeTokens
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import (
+    build_default_person_pipeline,
     build_default_pipeline,
     capabilities_after_stages,
     check_module_insertion,
@@ -21,20 +22,30 @@ class PipelinePanel(QtWidgets.QWidget):
     """Configures Global Pre-Face, per-Person, and Global Post-Face dynamic pipelines."""
 
     pipeline_changed = QtCore.Signal(list)
+    pipeline_ui_state_changed = QtCore.Signal(list)
 
     def __init__(
         self,
         registry: ModuleRegistry,
+        theme_tokens: ThemeTokens | None = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._registry = registry
+        self._tokens = theme_tokens or ThemeTokens()
         self._all_stages: list[PipelineStageConfig] = []
         self._persons: list[PersonRecord] = []
+        self._stage_cards: list[PipelineStageCard] = []
         self._active_scope: str = "global_pre"
         self._active_person_id: str | None = None
 
         self._build_ui()
+
+    def apply_theme_tokens(self, tokens: ThemeTokens) -> None:
+        """Propagate live theme changes to all rendered pipeline stage cards."""
+        self._tokens = tokens
+        for card in self._stage_cards:
+            card.apply_theme_tokens(tokens)
 
     def _build_ui(self) -> None:
         """Create scope selector, categorized Add Stage menu, and scrollable card list."""
@@ -85,12 +96,27 @@ class PipelinePanel(QtWidgets.QWidget):
         persons: Sequence[PersonRecord],
         selected_person_id: str | None = None,
     ) -> None:
-        """Load project stages and Persons, then rebuild the visible stage cards."""
-        self._all_stages = [stage.model_copy(deep=True) for stage in stages]
-        self._persons = [person.model_copy(deep=True) for person in persons]
-        if selected_person_id is not None:
-            self._active_scope = "person"
-            self._active_person_id = selected_person_id
+        """Load project stages and Persons, then rebuild the visible stage cards if changed."""
+        new_stages = [stage.model_copy(deep=True) for stage in stages]
+        new_persons = [person.model_copy(deep=True) for person in persons]
+        next_scope = "person" if selected_person_id is not None else self._active_scope
+        next_person_id = (
+            selected_person_id
+            if selected_person_id is not None
+            else self._active_person_id
+        )
+        if (
+            new_stages == self._all_stages
+            and new_persons == self._persons
+            and next_scope == self._active_scope
+            and next_person_id == self._active_person_id
+            and self._stage_cards
+        ):
+            return
+        self._all_stages = new_stages
+        self._persons = new_persons
+        self._active_scope = next_scope
+        self._active_person_id = next_person_id
         self._rebuild_scope_combo()
         self._rebuild_stage_cards()
 
@@ -212,18 +238,37 @@ class PipelinePanel(QtWidgets.QWidget):
         self._emit_and_refresh()
 
     def _on_load_default_pipeline(self) -> None:
-        """Replace Global stages with the built-in default pipeline guide."""
+        """Load built-in global stages and seed default swapper on empty Persons."""
         person_stages = [s for s in self._all_stages if s.scope == "person"]
-        self._all_stages = [*build_default_pipeline(self._registry), *person_stages]
+        persons_with_stages = {s.person_id for s in person_stages if s.person_id}
+        seeded_person_stages: list[PipelineStageConfig] = []
+        for person in self._persons:
+            if person.id not in persons_with_stages:
+                seeded_person_stages.extend(
+                    build_default_person_pipeline(self._registry, person.id)
+                )
+        self._all_stages = [
+            *build_default_pipeline(self._registry),
+            *person_stages,
+            *seeded_person_stages,
+        ]
         self._emit_and_refresh()
 
     def _on_stage_mutated(self, updated_stage: PipelineStageConfig) -> None:
-        """Update one stage's params/enabled/collapsed state and re-emit."""
+        """Update one stage's inference-affecting state and re-emit."""
         for idx, existing in enumerate(self._all_stages):
             if existing.id == updated_stage.id:
                 self._all_stages[idx] = updated_stage
                 break
         self.pipeline_changed.emit(self.get_all_stages())
+
+    def _on_stage_collapsed(self, updated_stage: PipelineStageConfig) -> None:
+        """Persist a stage card's collapsed state without triggering pipeline re-runs."""
+        for idx, existing in enumerate(self._all_stages):
+            if existing.id == updated_stage.id:
+                self._all_stages[idx] = updated_stage
+                break
+        self.pipeline_ui_state_changed.emit(self.get_all_stages())
 
     def _on_move_stage(self, stage_id: str, delta: int) -> None:
         """Move a stage earlier (-1) or later (+1) within the active scope."""
@@ -270,6 +315,7 @@ class PipelinePanel(QtWidgets.QWidget):
 
     def _rebuild_stage_cards(self) -> None:
         """Clear and reconstruct all collapsible cards for the active scope."""
+        self._stage_cards.clear()
         while self._cards_layout.count() > 1:
             layout_item = self._cards_layout.takeAt(0)
             widget = layout_item.widget() if layout_item is not None else None
@@ -296,5 +342,8 @@ class PipelinePanel(QtWidgets.QWidget):
                 on_stage_mutated=self._on_stage_mutated,
                 on_move_requested=self._on_move_stage,
                 on_delete_requested=self._on_delete_stage,
+                on_collapsed_changed=self._on_stage_collapsed,
+                theme_tokens=self._tokens,
             )
+            self._stage_cards.append(card)
             self._cards_layout.insertWidget(self._cards_layout.count() - 1, card)

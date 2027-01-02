@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.core.models import (
+    DetectedFaceRecord,
     KeyframeRecord,
     MediaAsset,
     PersonRecord,
@@ -19,6 +20,7 @@ from app.core.models import (
     TimelineClip,
     TimelineTransition,
 )
+from app.engine.backends import grouped_launch
 from app.media.compositor import TimelineCompositor
 from app.media.timeline_ops import total_timeline_frames
 
@@ -29,6 +31,7 @@ _STEADY_FRAMES_TARGET = 6
 _MIN_PTS_DELTA_SEC = 0.004  # 250 fps ceiling for VFR PTS delta sanity
 _MAX_PTS_DELTA_SEC = 0.25  # 4 fps floor before falling back to nominal clip FPS
 _RAM_BUDGET_BYTES = 192 * 1024 * 1024  # 192 MB cap for buffered preview frames
+_ACTIVE_PIPELINE_BUFFER_CAPACITY = 3  # Low-latency lookahead when AI stages are active
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,7 @@ class PlaybackStateSnapshot:
     stages: tuple[PipelineStageConfig, ...]
     persons: tuple[PersonRecord, ...]
     keyframes: tuple[KeyframeRecord, ...]
+    detected_faces: tuple[DetectedFaceRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,7 @@ PipelineRunner = Callable[
         Sequence[PipelineStageConfig],
         Sequence[PersonRecord],
         Sequence[KeyframeRecord],
+        Sequence[DetectedFaceRecord],
     ],
     tuple[np.ndarray, int],
 ]
@@ -105,6 +110,8 @@ class PlaybackBufferWorker:
         self._cond = threading.Condition()
         self._buffer: deque[BufferedPlaybackFrame] = deque()
         self._work_durations: deque[float] = deque(maxlen=_READY_TIMES_WINDOW)
+        self._generation = 0
+        self._reset_cursor: int | None = None
         self._stop_requested = False
         self._eof = False
         self._error_message: str | None = None
@@ -187,20 +194,40 @@ class PlaybackBufferWorker:
             pace *= _STEADY_FRAMES_TARGET / float(waiting)
         return max(target_delay, min(pace, 0.5))
 
-    def stop(self, timeout_seconds: float = 2.0) -> None:
-        """Stop the producer thread and release all buffered frames cleanly."""
+    def invalidate_from(self, frame_index: int) -> None:
+        """Discard stale buffered frames and resume producing from ``frame_index``."""
+        with self._cond:
+            self._generation += 1
+            self._buffer.clear()
+            self._work_durations.clear()
+            self._reset_cursor = max(0, int(frame_index))
+            self._eof = False
+            self._error_message = None
+            self._cond.notify_all()
+
+    def stop(self, *, wait: bool = False, timeout_seconds: float = 2.0) -> None:
+        """Stop the producer thread and release buffered frames (optionally joining)."""
         with self._cond:
             self._stop_requested = True
+            self._generation += 1
             self._buffer.clear()
             self._cond.notify_all()
-        if self._thread.is_alive():
+        if wait and self._thread.is_alive():
             self._thread.join(timeout=timeout_seconds)
 
     def _run_producer(self) -> None:
+        grouped_launch.ignore_recordings()
         cursor = self._start_frame
         black_cache: tuple[int, int, np.ndarray] | None = None
 
         while True:
+            with self._cond:
+                if self._stop_requested:
+                    return
+                if self._reset_cursor is not None:
+                    cursor = self._reset_cursor
+                    self._reset_cursor = None
+
             state = self._get_state_fn()
             if state is None or not state.clips:
                 with self._cond:
@@ -218,14 +245,31 @@ class PlaybackBufferWorker:
                     with self._cond:
                         self._eof = True
                         self._cond.notify_all()
-                    return
+                        while not self._stop_requested and self._reset_cursor is None:
+                            self._cond.wait(timeout=0.05)
+                        if self._stop_requested:
+                            return
+                        continue
 
-            max_buf = _adaptive_buffer_capacity(state.canvas_width, state.canvas_height)
+            has_active_pipeline = any(stage.enabled for stage in state.stages)
+            max_buf = (
+                _ACTIVE_PIPELINE_BUFFER_CAPACITY
+                if has_active_pipeline
+                else _adaptive_buffer_capacity(state.canvas_width, state.canvas_height)
+            )
             with self._cond:
-                while len(self._buffer) >= max_buf and not self._stop_requested:
+                while (
+                    len(self._buffer) >= max_buf
+                    and not self._stop_requested
+                    and self._reset_cursor is None
+                ):
                     self._cond.wait(timeout=0.05)
                 if self._stop_requested:
                     return
+                if self._reset_cursor is not None:
+                    cursor = self._reset_cursor
+                    self._reset_cursor = None
+                gen = self._generation
 
             t0 = time.perf_counter()
             try:
@@ -272,6 +316,7 @@ class PlaybackBufferWorker:
                         state.stages,
                         state.persons,
                         state.keyframes,
+                        state.detected_faces,
                     )
                     clip_id = rendered.clip_id
                     asset_path = rendered.asset_path
@@ -305,11 +350,19 @@ class PlaybackBufferWorker:
                     self._cond.notify_all()
                 return
 
+            should_yield = False
             with self._cond:
                 if self._stop_requested:
                     return
+                if self._generation != gen:
+                    # Stale frame from before a live seek or pipeline edit — discard.
+                    continue
                 self._buffer.append(item)
                 self._work_durations.append(max(0.0, item.elapsed_ms / 1000.0))
+                should_yield = has_active_pipeline and len(self._buffer) >= 2
                 self._cond.notify_all()
 
             cursor += 1
+            if should_yield:
+                # Brief cooperative yield keeps UI/DWM responsive under continuous GPU work.
+                time.sleep(0.001)

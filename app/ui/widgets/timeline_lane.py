@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -14,8 +15,9 @@ from app.core.models import (
     TimelineTransition,
 )
 from app.media.timeline_ops import total_timeline_frames
+from app.ui.widgets.media_panel import ASSET_MIME_TYPE
 from app.ui.widgets.responsive_layout import ElidedLabel, FlowLayout
-from app.ui.widgets.timeline_canvas import TimelineCanvas
+from app.ui.widgets.timeline_canvas import PREVIEW_CLIP_MIME_TYPE, TimelineCanvas
 
 _ZOOM_SLIDER_MAX = 1000
 _MAX_PIXELS_PER_FRAME = 40.0
@@ -51,6 +53,7 @@ class TimelineLaneWidget(QtWidgets.QFrame):
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setAcceptDrops(True)
         self.setProperty("role", "timeline_lane")
         self.setProperty("active", False)
         self.setSizePolicy(
@@ -415,3 +418,41 @@ class TimelineLaneWidget(QtWidgets.QFrame):
     def _on_canvas_scrubbed(self, frame_index: int) -> None:
         self._playhead_frame = max(0, int(frame_index))
         self.playhead_scrubbed.emit(self._playhead_frame)
+
+    # --- Lane-Level Drag-and-Drop Fallback (Header / Action Strip) ------------
+
+    def _accepts_lane_drop(self, mime: QtCore.QMimeData) -> bool:
+        if self._lane_role == "preview":
+            return mime.hasFormat(ASSET_MIME_TYPE)
+        return mime.hasFormat(ASSET_MIME_TYPE) or mime.hasFormat(PREVIEW_CLIP_MIME_TYPE)
+
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        if self._accepts_lane_drop(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
+        if self._accepts_lane_drop(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        mime = event.mimeData()
+        drop_frame = (
+            0 if self._lane_role == "preview" else total_timeline_frames(self._clips)
+        )
+        if self._lane_role == "editor" and mime.hasFormat(PREVIEW_CLIP_MIME_TYPE):
+            raw = bytes(mime.data(PREVIEW_CLIP_MIME_TYPE).data())
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return
+            if isinstance(payload, dict) and payload.get("asset_id"):
+                self.canvas.clip_segment_dropped_at_frame.emit(payload, drop_frame)
+                event.acceptProposedAction()
+            return
+
+        if mime.hasFormat(ASSET_MIME_TYPE):
+            raw = bytes(mime.data(ASSET_MIME_TYPE).data())
+            asset_id = raw.decode("utf-8", errors="ignore")
+            if asset_id:
+                self.canvas.asset_dropped_at_frame.emit(asset_id, drop_frame)
+                event.acceptProposedAction()

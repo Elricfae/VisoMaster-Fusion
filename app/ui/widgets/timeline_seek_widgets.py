@@ -27,13 +27,16 @@ class SeekFrameSpinBox(QtWidgets.QSpinBox):
         self._focus_start_value = 0
         self._syncing = False
         self._suppress_commit_on_blur = False
+        self._last_tooltip_state: tuple[bool, int] | None = None
 
         self.setProperty("role", "mono")
         self.setSuffix(" f")
         self.setRange(0, 0)
         self.setKeyboardTracking(False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if (seek_le := self.lineEdit()) is not None:
+            seek_le.setTextMargins(3, 0, 3, 0)
         self.setEnabled(False)
         self.setToolTip("No clips on active timeline")
         self.editingFinished.connect(self._on_editing_finished)
@@ -87,12 +90,16 @@ class SeekFrameSpinBox(QtWidgets.QSpinBox):
                 self._syncing = False
             self.fit_to_range()
 
-        self.setEnabled(bool(enabled))
-        self.setToolTip(
-            f"Current frame (0–{safe_max}) — edit and press Enter to jump"
-            if enabled
-            else "No clips on active timeline"
-        )
+        is_enabled = bool(enabled)
+        self.setEnabled(is_enabled)
+        tooltip_state = (is_enabled, safe_max)
+        if tooltip_state != self._last_tooltip_state:
+            self._last_tooltip_state = tooltip_state
+            self.setToolTip(
+                f"Current frame (0–{safe_max}) — edit and press Enter to jump"
+                if is_enabled
+                else "No clips on active timeline"
+            )
 
         if force or not self.hasFocus():
             self._set_value_silently(clamped)
@@ -118,12 +125,6 @@ class SeekFrameSpinBox(QtWidgets.QSpinBox):
         self._focus_start_value = self.value()
         super().focusInEvent(event)
         QtCore.QTimer.singleShot(0, self.selectAll)
-
-    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
-        if not self.hasFocus():
-            event.ignore()
-            return
-        super().wheelEvent(event)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         key = event.key()
@@ -175,6 +176,7 @@ class TimecodeSeekEdit(QtWidgets.QLineEdit):
         self._live_text = "00:00:00:00"
         self._max_timecode_text = "00:00:00:00"
         self._focus_start_text = "00:00:00:00"
+        self._last_fitted_text_len = len("00:00:00:00")
         self._suppress_commit_on_blur = False
 
         self.setProperty("role", "mono")
@@ -185,14 +187,20 @@ class TimecodeSeekEdit(QtWidgets.QLineEdit):
             "Timecode HH:MM:SS:FF (also accepts MM:SS:FF, MM:SS, or seconds) — "
             "edit and press Enter to jump"
         )
-        self.textChanged.connect(lambda _text: self.fit_to_font())
+        self.textChanged.connect(self._on_text_changed)
         self.editingFinished.connect(self._on_editing_finished)
         self.fit_to_font()
+
+    def _on_text_changed(self, text: str) -> None:
+        """Refit box width only when user typing exceeds the already-fitted character length."""
+        if len(text) > self._last_fitted_text_len:
+            self.fit_to_font()
 
     def fit_to_font(self) -> None:
         """Resize box cleanly to fit current and max timecode in the active monospace font."""
         candidates = ("00:00:00:00", self._max_timecode_text, self.text())
         widest = max(candidates, key=len)
+        self._last_fitted_text_len = len(widest)
         fit_line_edit_to_text(self, widest, min_sample="00:00:00:00")
 
     def sizeHint(self) -> QtCore.QSize:

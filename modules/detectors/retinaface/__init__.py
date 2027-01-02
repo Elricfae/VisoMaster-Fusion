@@ -1,4 +1,4 @@
-"""RetinaFace (det_10g) drop-in detector module entry point."""
+"""RetinaFace drop-in detector module package."""
 
 from __future__ import annotations
 

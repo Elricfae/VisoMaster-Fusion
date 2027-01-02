@@ -141,6 +141,7 @@ class PreviewTimelineSession:
             persons=editor_snapshot.persons,
             # Omit Editor timeline keyframes so source preview tests base pipeline params cleanly.
             keyframes=(),
+            detected_faces=editor_snapshot.detected_faces,
         )
 
     def _clamp_playhead(self) -> None:

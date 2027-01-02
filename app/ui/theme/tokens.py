@@ -5,6 +5,7 @@ from __future__ import annotations
 from string import Template
 
 from app.core.models import ThemeTokens
+from app.ui.theme.icons import ensure_checkbox_check_icon_path
 
 # Single concise stylesheet template replacing legacy multi-thousand-line QSS files.
 _QSS_TEMPLATE = Template(
@@ -173,6 +174,36 @@ QToolButton[role="header_icon"]:checked {
     color: $bg_base;
 }
 
+QToolButton[role="compact_icon_btn"] {
+    background-color: $bg_elevated;
+    color: $text_secondary;
+    border: 1px solid $border;
+    border-radius: 3px;
+    padding: 1px;
+}
+
+QToolButton[role="compact_icon_btn"]:hover {
+    border-color: $accent;
+    color: $text_primary;
+}
+
+QToolButton[role="reset_default_btn"] {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 1px;
+}
+
+QToolButton[role="reset_default_btn"]:hover:enabled {
+    background-color: $bg_elevated;
+    border-color: $accent;
+}
+
+QToolButton[role="reset_default_btn"]:disabled {
+    background-color: transparent;
+    border-color: transparent;
+}
+
 QToolButton[role="danger_toggle"]:checked {
     background-color: $danger;
     border-color: $danger;
@@ -191,6 +222,26 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QListWidget, QScrollA
     border: 1px solid $border;
     border-radius: 4px;
     padding: 3px 6px;
+}
+
+QSpinBox, QDoubleSpinBox, QTimeEdit {
+    padding: 2px 5px;
+}
+
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
+QTimeEdit::up-button, QTimeEdit::down-button {
+    width: 0px;
+    height: 0px;
+    border: none;
+}
+
+QSpinBox::up-arrow, QSpinBox::down-arrow,
+QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow,
+QTimeEdit::up-arrow, QTimeEdit::down-arrow {
+    width: 0px;
+    height: 0px;
+    image: none;
 }
 
 QTableWidget, QTableView {
@@ -472,16 +523,89 @@ QSlider::handle:horizontal {
 }
 
 QCheckBox::indicator {
-    width: 14px;
-    height: 14px;
+    width: 15px;
+    height: 15px;
     border: 1px solid $border;
     border-radius: 3px;
     background-color: $bg_elevated;
 }
 
+QCheckBox::indicator:hover {
+    border-color: $accent;
+}
+
 QCheckBox::indicator:checked {
     background-color: $accent;
     border-color: $accent;
+    $checkbox_check_image
+}
+
+QCheckBox::indicator:disabled {
+    background-color: $bg_surface;
+    border-color: $border;
+}
+
+QCheckBox::indicator:checked:disabled {
+    background-color: $text_muted;
+    border-color: $text_muted;
+    $checkbox_check_image
+}
+
+QProgressBar[role="vram_bar"] {
+    background-color: $bg_elevated;
+    color: $text_primary;
+    border: 1px solid $border;
+    border-radius: 4px;
+    text-align: center;
+    font-family: "$font_mono";
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+
+QProgressBar[role="vram_bar"]:hover {
+    border-color: $accent;
+}
+
+QProgressBar[role="vram_bar"]::chunk {
+    background-color: $accent;
+    border-radius: 3px;
+}
+
+QProgressBar[role="vram_bar"][high="true"]::chunk {
+    background-color: $danger;
+}
+
+QToolButton[role="vram_clear_btn"] {
+    background-color: $bg_elevated;
+    color: $text_secondary;
+    border: 1px solid $border;
+    border-radius: 4px;
+    padding: 2px 6px;
+}
+
+QToolButton[role="vram_clear_btn"]:hover {
+    border-color: $danger;
+    color: $text_primary;
+}
+
+QFrame[role="vram_popup"] {
+    background-color: $bg_surface;
+    border: 1px solid $border;
+    border-radius: 6px;
+}
+
+QFrame[role="vram_popup"] QLabel {
+    background-color: transparent;
+}
+
+QLabel[role="vram_badge"] {
+    background-color: $bg_elevated;
+    color: $text_secondary;
+    border: 1px solid $border;
+    border-radius: 3px;
+    padding: 1px 5px;
+    font-family: "$font_mono";
+    font-size: 8pt;
 }
 """
 )
@@ -489,6 +613,10 @@ QCheckBox::indicator:checked {
 
 def compile_theme_qss(theme_tokens: ThemeTokens) -> str:
     """Compile a 13-token ``ThemeTokens`` model into a complete Qt stylesheet."""
+    check_icon_path = ensure_checkbox_check_icon_path(theme_tokens)
+    checkbox_check_image = (
+        f'image: url("{check_icon_path}");' if check_icon_path else ""
+    )
     return _QSS_TEMPLATE.substitute(
         bg_base=theme_tokens.bg_base,
         bg_surface=theme_tokens.bg_surface,
@@ -503,4 +631,5 @@ def compile_theme_qss(theme_tokens: ThemeTokens) -> str:
         font_family=theme_tokens.font_family,
         font_size_base=theme_tokens.font_size_base,
         font_mono=theme_tokens.font_mono,
+        checkbox_check_image=checkbox_check_image,
     )

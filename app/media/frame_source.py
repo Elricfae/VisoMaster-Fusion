@@ -8,12 +8,14 @@ import os
 import sys
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 import cv2
 import numpy as np
 
+from app.core.console import log_info
 from app.core.models import MediaAsset
 from app.media.media_probe import (
     BT601_TO_BT709_BGR,
@@ -34,6 +36,19 @@ VIDEO_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 _FORWARD_GRAB_MAX_STEP = 6
+_MAX_CONCURRENT_NVDEC_HANDLES = 2
+
+
+@dataclass(frozen=True)
+class GpuDecoderStats:
+    """Telemetry describing one active NVDEC hardware video decoder in VRAM."""
+
+    file_name: str
+    file_path: str
+    width: int
+    height: int
+    gpu_id: int
+    estimated_vram_mb: int
 
 
 class _VideoHandleProtocol(Protocol):
@@ -319,12 +334,26 @@ class MediaSourcePool:
         self._max_open_videos = max(1, int(max_open_videos))
         self._max_cached_images = max(4, int(max_cached_images))
         self._decoder_backend = decoder_backend
-        self._gpu_id = int(gpu_id)
+        self._gpu_id = self._clamp_cuda_gpu_id(gpu_id)
         self._opencv_threads = 1 if thumbnail_mode else max(0, int(opencv_threads))
         self._thumbnail_mode = thumbnail_mode
         self._pool_lock = threading.RLock()
         self._video_handles: OrderedDict[str, _VideoHandleProtocol] = OrderedDict()
         self._image_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+
+    @staticmethod
+    def _clamp_cuda_gpu_id(gpu_id: int) -> int:
+        """Clamp ``gpu_id`` to installed CUDA device count so NVDEC never gets an invalid ordinal."""
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                count = int(torch.cuda.device_count())
+                if count > 0:
+                    return max(0, min(count - 1, int(gpu_id)))
+        except Exception:
+            pass
+        return 0
 
     def configure(
         self,
@@ -335,16 +364,17 @@ class MediaSourcePool:
         opencv_threads: int,
     ) -> None:
         """Apply updated decoder settings live, reopening handles cleanly on change."""
+        safe_gpu_id = self._clamp_cuda_gpu_id(gpu_id)
         handles_to_close: list[_VideoHandleProtocol] = []
         with self._pool_lock:
             needs_reset = (
                 decoder_backend != self._decoder_backend
-                or gpu_id != self._gpu_id
+                or safe_gpu_id != self._gpu_id
                 or opencv_threads != self._opencv_threads
             )
             self._max_open_videos = max(1, int(max_open_videos))
             self._decoder_backend = decoder_backend
-            self._gpu_id = int(gpu_id)
+            self._gpu_id = safe_gpu_id
             if not self._thumbnail_mode:
                 self._opencv_threads = max(0, int(opencv_threads))
             if needs_reset:
@@ -473,6 +503,18 @@ class MediaSourcePool:
             else:
                 self._video_handles[cache_key] = new_handle
                 self._video_handles.move_to_end(cache_key)
+                # Cap concurrent NVDEC GPU handles so multi-clip timelines don't bloat VRAM.
+                max_nvdec = min(_MAX_CONCURRENT_NVDEC_HANDLES, self._max_open_videos)
+                nvdec_keys = [
+                    key
+                    for key, handle in self._video_handles.items()
+                    if isinstance(handle, NvVideoHandle)
+                ]
+                while len(nvdec_keys) > max_nvdec:
+                    oldest_key = nvdec_keys.pop(0)
+                    evicted_nv = self._video_handles.pop(oldest_key, None)
+                    if evicted_nv is not None:
+                        evicted_handles.append(evicted_nv)
                 while len(self._video_handles) > self._max_open_videos:
                     _, evicted = self._video_handles.popitem(last=False)
                     evicted_handles.append(evicted)
@@ -518,6 +560,43 @@ class MediaSourcePool:
                     return fallback.read_frame_with_pts(frame_index)
                 return None, None
         return None, None
+
+    def describe_gpu_decoders(self) -> list[GpuDecoderStats]:
+        """Return telemetry for every currently open NVDEC hardware decoder."""
+        stats: list[GpuDecoderStats] = []
+        with self._pool_lock:
+            handles = list(self._video_handles.values())
+        for handle in handles:
+            if isinstance(handle, NvVideoHandle) and not handle.is_closed:
+                stats.append(
+                    GpuDecoderStats(
+                        file_name=handle.file_path.name,
+                        file_path=str(handle.file_path),
+                        width=handle.width,
+                        height=handle.height,
+                        gpu_id=handle.gpu_id,
+                        estimated_vram_mb=handle.estimated_vram_mb,
+                    )
+                )
+        return stats
+
+    def release_gpu_decoders(self) -> int:
+        """Close all open NVDEC hardware decoders immediately to reclaim VRAM."""
+        to_close: list[NvVideoHandle] = []
+        with self._pool_lock:
+            for key in list(self._video_handles.keys()):
+                handle = self._video_handles.get(key)
+                if isinstance(handle, NvVideoHandle):
+                    self._video_handles.pop(key, None)
+                    to_close.append(handle)
+        for handle in to_close:
+            handle.close()
+        if to_close:
+            log_info(
+                "NVDEC",
+                f"Closed {len(to_close)} NVDEC GPU video decoder(s) to reclaim VRAM.",
+            )
+        return len(to_close)
 
     def close_all(self) -> None:
         """Close every cached video decoder and clear image caches."""

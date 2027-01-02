@@ -9,6 +9,7 @@ panel reduction/restoration and keeping independent floating panels untouched.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import time
 from typing import TYPE_CHECKING, cast
@@ -122,6 +123,8 @@ class FullscreenOverlayController(QtCore.QObject):
 
         self._top_toolbar: QtWidgets.QToolBar | None = None
         self._toolbar_was_visible = True
+        self._top_trailing_widget: QtWidgets.QWidget | None = None
+        self._restore_top_trailing_cb: Callable[[QtWidgets.QWidget], None] | None = None
         self._dock_reducer: DockReduceController | None = None
 
         self._is_active = False
@@ -193,6 +196,15 @@ class FullscreenOverlayController(QtCore.QObject):
     def set_top_toolbar(self, toolbar: QtWidgets.QToolBar) -> None:
         """Register the main top toolbar so it is masked and mirrored in overlay mode."""
         self._top_toolbar = toolbar
+
+    def set_top_trailing_widget(
+        self,
+        widget: QtWidgets.QWidget,
+        restore_cb: Callable[[QtWidgets.QWidget], None],
+    ) -> None:
+        """Register a toolbar widget moved into the top overlay bar during fullscreen."""
+        self._top_trailing_widget = widget
+        self._restore_top_trailing_cb = restore_cb
 
     def set_dock_reducer(self, reducer: DockReduceController) -> None:
         """Register the normal-mode dock reducer so reduced docks and rails stay synced."""
@@ -574,6 +586,10 @@ class FullscreenOverlayController(QtCore.QObject):
         if self._top_toolbar is not None:
             self._toolbar_was_visible = self._top_toolbar.isVisible()
             self._slots["top"].drawer.sync_toolbar_actions(self._top_toolbar.actions())
+            if self._top_trailing_widget is not None:
+                self._slots["top"].drawer.mount_trailing_widget(
+                    self._top_trailing_widget
+                )
             self._top_toolbar.hide()
 
         self._main_window.menuBar().hide()
@@ -661,6 +677,9 @@ class FullscreenOverlayController(QtCore.QObject):
         self._locked_floating_areas.clear()
 
         self._slots["top"].drawer.hide()
+        detached_trailing = self._slots["top"].drawer.unmount_trailing_widget()
+        if detached_trailing is not None and self._restore_top_trailing_cb is not None:
+            self._restore_top_trailing_cb(detached_trailing)
         if self._top_toolbar is not None:
             self._top_toolbar.setVisible(self._toolbar_was_visible)
 

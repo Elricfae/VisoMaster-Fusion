@@ -9,6 +9,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from app.core.models import ThemeRecord, new_entity_id
 from app.ui.theme.icons import contrast_text_hex
 from app.ui.theme.manager import ThemeManager
+from app.ui.widgets.setting_controls import configure_compact_spinbox
 
 # Ordered list of editable color tokens presented as clickable swatch buttons.
 _COLOR_TOKEN_FIELDS: tuple[tuple[str, str], ...] = (
@@ -127,6 +128,7 @@ class ThemeEditorDialog(QtWidgets.QDialog):
 
         self._font_size_spin = QtWidgets.QSpinBox()
         self._font_size_spin.setRange(8, 18)
+        configure_compact_spinbox(self._font_size_spin, "18", min_sample="000")
         self._font_size_spin.valueChanged.connect(self._on_font_edited)
         form_layout.addRow("Base Font Size (pt)", self._font_size_spin)
 

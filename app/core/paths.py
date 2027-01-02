@@ -7,9 +7,13 @@ storage, media, and engine layers can resolve locations headlessly.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_VALID_TRT_PRECISIONS: tuple[str, ...] = ("FP16", "FP32", "BF16")
+_UNSAFE_PATH_CHARS = re.compile(r'[<>:"/\\|?*]')
 
 
 def get_project_root() -> Path:
@@ -99,3 +103,55 @@ def get_app_data_dir() -> Path:
 def get_app_db_path() -> Path:
     """Return the full path to the global application SQLite database."""
     return get_settings_dir() / "app_data.db"
+
+
+def get_rt_engines_dir() -> Path:
+    """Return the project-root ``RT-Engines/`` directory holding compiled caches."""
+    engines_dir = get_project_root() / "RT-Engines"
+    engines_dir.mkdir(parents=True, exist_ok=True)
+    return engines_dir
+
+
+def get_trt_engines_root() -> Path:
+    """Return ``RT-Engines/TRT/`` containing per-precision TensorRT cache folders."""
+    trt_root = get_rt_engines_dir() / "TRT"
+    trt_root.mkdir(parents=True, exist_ok=True)
+    return trt_root
+
+
+def get_trt_engine_dir(precision: str = "FP16") -> Path:
+    """Return ``RT-Engines/TRT/<PRECISION>/`` for ``FP16``, ``FP32``, or ``BF16``."""
+    normalized = precision.strip().upper()
+    if normalized not in _VALID_TRT_PRECISIONS:
+        raise ValueError(
+            f"Unsupported TensorRT precision {precision!r}; expected one of {_VALID_TRT_PRECISIONS}."
+        )
+    precision_dir = get_trt_engines_root() / normalized
+    precision_dir.mkdir(parents=True, exist_ok=True)
+    return precision_dir
+
+
+def get_rtx_engine_dir(model_key: str | None = None) -> Path:
+    """Return ``RT-Engines/RTX/`` or a per-model cache subfolder inside it."""
+    rtx_root = get_rt_engines_dir() / "RTX"
+    rtx_root.mkdir(parents=True, exist_ok=True)
+    if not model_key:
+        return rtx_root
+    sanitized = _UNSAFE_PATH_CHARS.sub("_", model_key.strip()) or "model"
+    model_dir = rtx_root / sanitized
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return model_dir
+
+
+def get_coreml_cache_dir() -> Path:
+    """Return ``RT-Engines/CoreML/`` for compiled CoreML caches on macOS."""
+    coreml_dir = get_rt_engines_dir() / "CoreML"
+    coreml_dir.mkdir(parents=True, exist_ok=True)
+    return coreml_dir
+
+
+def ensure_rt_engines_layout() -> None:
+    """Ensure ``RT-Engines/TRT/{FP16,FP32,BF16}`` and ``RT-Engines/RTX`` exist."""
+    for precision in _VALID_TRT_PRECISIONS:
+        get_trt_engine_dir(precision)
+    get_rtx_engine_dir()

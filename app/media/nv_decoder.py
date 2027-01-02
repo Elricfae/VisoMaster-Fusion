@@ -14,6 +14,9 @@ from typing import Any
 
 import numpy as np
 
+from app.core.console import log_info
+from app.engine.backends.cuda_sync import download_hwc_tensor_to_cpu
+from app.engine.backends.gpu_memory import query_gpu_memory_mb
 from app.media.media_probe import VideoProbeInfo, probe_video_info
 
 logger = logging.getLogger(__name__)
@@ -126,7 +129,10 @@ class NvVideoHandle:
         self.lock = threading.RLock()
         self._closed = False
         self.file_path = Path(file_path)
-        self.gpu_id = int(gpu_id)
+        device_count = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+        self.gpu_id = (
+            max(0, min(device_count - 1, int(gpu_id))) if device_count > 0 else 0
+        )
         self.next_frame_index = 0
         self._decoder_cursor = 0
         self._tick_sec = 0.0
@@ -136,7 +142,11 @@ class NvVideoHandle:
         self._stream: Any = None
         self._sync_event: Any = None
         self._decoder: Any = None
+        self.width: int = 0
+        self.height: int = 0
+        self.estimated_vram_mb: int = 0
 
+        vram_before_mb, _ = query_gpu_memory_mb(self.gpu_id)
         try:
             torch.cuda.init()
             self._stream = torch.cuda.Stream(device=self.gpu_id)
@@ -163,6 +173,8 @@ class NvVideoHandle:
                     f"Invalid NVDEC stream metadata ({stored_width}x{stored_height}, "
                     f"frames={num_frames}, fps={fps})"
                 )
+            self.width = stored_width
+            self.height = stored_height
             self.frame_count = num_frames
 
             # Query container timebase once for VFR PTS calculation, releasing demuxer immediately.
@@ -190,6 +202,14 @@ class NvVideoHandle:
             self._prefetched_frame0_pts = 0.0 if self._tick_sec > 0.0 else None
             self._decoder_cursor = 1
             self.next_frame_index = 0
+
+            vram_after_mb, _ = query_gpu_memory_mb(self.gpu_id)
+            self.estimated_vram_mb = max(0, vram_after_mb - vram_before_mb)
+            log_info(
+                "NVDEC",
+                f"Opened {self.file_path.name} ({self.width}x{self.height}) "
+                f"on GPU {self.gpu_id} | vram=+{self.estimated_vram_mb} MiB",
+            )
         except Exception:
             self.close()
             raise
@@ -217,7 +237,7 @@ class NvVideoHandle:
                 if self._container_rotation != 0:
                     rgb_chw = _apply_gpu_rotation(rgb_chw, self._container_rotation)
                 rgb_hwc = rgb_chw.permute(1, 2, 0).contiguous()
-                frame_rgb: np.ndarray = rgb_hwc.cpu().numpy()
+                frame_rgb: np.ndarray = download_hwc_tensor_to_cpu(rgb_hwc)
             _sync_stream_blocking(self._stream, self._sync_event)
             return frame_rgb, timestamp
         finally:

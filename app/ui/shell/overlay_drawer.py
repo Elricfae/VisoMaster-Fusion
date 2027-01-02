@@ -195,6 +195,8 @@ class OverlayDrawer(QtWidgets.QFrame):
         self._mounted_tab_widgets: list[QtWidgets.QTabWidget | None] = []
         self._created_containers: list[QtWidgets.QWidget] = []
         self._action_buttons: list[QtWidgets.QToolButton] = []
+        self._trailing_widget: QtWidgets.QWidget | None = None
+        self._trailing_widget_layout: QtWidgets.QHBoxLayout | None = None
         self._mounted_cluster_count = 0
 
         self.setProperty("role", "overlay")
@@ -226,6 +228,11 @@ class OverlayDrawer(QtWidgets.QFrame):
         self._actions_layout.setSpacing(6)
         root_layout.addLayout(self._actions_layout)
         root_layout.addStretch(1)
+
+        self._trailing_widget_layout = QtWidgets.QHBoxLayout()
+        self._trailing_widget_layout.setContentsMargins(0, 0, 0, 0)
+        self._trailing_widget_layout.setSpacing(6)
+        root_layout.addLayout(self._trailing_widget_layout)
 
         reduced_btn = QtWidgets.QToolButton(self)
         reduced_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -449,13 +456,42 @@ class OverlayDrawer(QtWidgets.QFrame):
         self._action_buttons.clear()
 
         for action in actions:
-            if action.isSeparator() or not action.isVisible():
+            if (
+                action.isSeparator()
+                or not action.isVisible()
+                or isinstance(action, QtWidgets.QWidgetAction)
+            ):
                 continue
             button = QtWidgets.QToolButton(self)
             button.setDefaultAction(action)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             self._actions_layout.addWidget(button)
             self._action_buttons.append(button)
+
+    def mount_trailing_widget(self, widget: QtWidgets.QWidget) -> None:
+        """Mount a live widget (e.g. VRAM monitor) on the right side of the top bar."""
+        if self._edge != "top" or self._trailing_widget_layout is None:
+            return
+        if self._trailing_widget is widget:
+            widget.show()
+            return
+        if self._trailing_widget is not None:
+            self.unmount_trailing_widget()
+        self._trailing_widget = widget
+        widget.setParent(self)
+        self._trailing_widget_layout.addWidget(widget)
+        widget.show()
+
+    def unmount_trailing_widget(self) -> QtWidgets.QWidget | None:
+        """Detach and return any trailing widget without deleting it."""
+        widget = self._trailing_widget
+        if widget is None:
+            return None
+        self._trailing_widget = None
+        if self._trailing_widget_layout is not None:
+            self._trailing_widget_layout.removeWidget(widget)
+        widget.setParent(None)
+        return widget
 
     def _build_cluster_widget(
         self,

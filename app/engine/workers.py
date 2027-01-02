@@ -15,7 +15,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from app.core.models import KeyframeRecord, PersonRecord, PipelineStageConfig
+from app.core.models import (
+    DetectedFaceRecord,
+    KeyframeRecord,
+    PersonRecord,
+    PipelineStageConfig,
+)
+from app.engine.backends import grouped_launch
 from app.engine.contracts import PipelineContext
 from app.engine.pipeline import PipelineExecutor
 
@@ -34,6 +40,7 @@ class _PreviewRequest:
     stages: tuple[PipelineStageConfig, ...]
     persons: tuple[PersonRecord, ...]
     keyframes: tuple[KeyframeRecord, ...]
+    detected_faces: tuple[DetectedFaceRecord, ...] = ()
     frame_rgb: np.ndarray | None = None
     frame_provider: FrameProvider | None = None
     request_token: int = 0
@@ -71,6 +78,7 @@ class PreviewWorker:
         persons: Sequence[PersonRecord] = (),
         keyframes: Sequence[KeyframeRecord] = (),
         *,
+        detected_faces: Sequence[DetectedFaceRecord] = (),
         frame_provider: FrameProvider | None = None,
         request_token: int = 0,
     ) -> None:
@@ -82,6 +90,7 @@ class PreviewWorker:
             stages=tuple(stages),
             persons=tuple(persons),
             keyframes=tuple(keyframes),
+            detected_faces=tuple(detected_faces),
             frame_rgb=frame_rgb,
             frame_provider=frame_provider,
             request_token=int(request_token),
@@ -106,6 +115,7 @@ class PreviewWorker:
 
     def _run_loop(self) -> None:
         """Wait for the latest preview request, decode if lazy, and run the pipeline."""
+        grouped_launch.ignore_recordings()
         while True:
             with self._condition:
                 while self._pending_request is None and not self._stop_requested:
@@ -134,6 +144,7 @@ class PreviewWorker:
                     stages=active_request.stages,
                     persons=active_request.persons,
                     keyframes=active_request.keyframes,
+                    detected_faces=active_request.detected_faces,
                 )
                 elapsed_ms = (time.perf_counter() - start_time) * 1000.0
                 if self._on_result is not None:

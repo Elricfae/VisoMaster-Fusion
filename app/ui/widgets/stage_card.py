@@ -6,10 +6,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
-from app.core.models import PipelineStageConfig
+from app.core.models import PipelineStageConfig, ThemeTokens
 from app.engine.contracts import BaseModule
+from app.ui.theme.icons import make_chevron_icon
 from app.ui.widgets.param_form import ParameterFormWidget, load_custom_module_widget
 
 
@@ -25,6 +26,8 @@ class PipelineStageCard(QtWidgets.QFrame):
         on_stage_mutated: Callable[[PipelineStageConfig], None],
         on_move_requested: Callable[[str, int], None],
         on_delete_requested: Callable[[str], None],
+        on_collapsed_changed: Callable[[PipelineStageConfig], None] | None = None,
+        theme_tokens: ThemeTokens | None = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -32,6 +35,9 @@ class PipelineStageCard(QtWidgets.QFrame):
 
         self._stage = stage_config.model_copy(deep=True)
         self._on_stage_mutated = on_stage_mutated
+        self._on_collapsed_changed = on_collapsed_changed
+        self._tokens = theme_tokens or ThemeTokens()
+        self._param_form: ParameterFormWidget | None = None
 
         card_layout = QtWidgets.QVBoxLayout(self)
         card_layout.setContentsMargins(6, 5, 6, 5)
@@ -42,7 +48,9 @@ class PipelineStageCard(QtWidgets.QFrame):
         header_row.setSpacing(4)
 
         self._collapse_btn = QtWidgets.QToolButton()
-        self._collapse_btn.setFixedWidth(22)
+        self._collapse_btn.setProperty("role", "compact_icon_btn")
+        self._collapse_btn.setFixedSize(22, 22)
+        self._collapse_btn.setIconSize(QtCore.QSize(13, 13))
         self._collapse_btn.clicked.connect(self._toggle_collapsed)
         header_row.addWidget(self._collapse_btn)
 
@@ -62,18 +70,24 @@ class PipelineStageCard(QtWidgets.QFrame):
         header_row.addWidget(title_label, stretch=1)
 
         up_button = QtWidgets.QToolButton()
+        up_button.setProperty("role", "compact_icon_btn")
+        up_button.setFixedSize(22, 22)
         up_button.setText("↑")
         up_button.setToolTip("Move stage earlier")
         up_button.clicked.connect(lambda: on_move_requested(self._stage.id, -1))
         header_row.addWidget(up_button)
 
         down_button = QtWidgets.QToolButton()
+        down_button.setProperty("role", "compact_icon_btn")
+        down_button.setFixedSize(22, 22)
         down_button.setText("↓")
         down_button.setToolTip("Move stage later")
         down_button.clicked.connect(lambda: on_move_requested(self._stage.id, 1))
         header_row.addWidget(down_button)
 
         remove_button = QtWidgets.QToolButton()
+        remove_button.setProperty("role", "compact_icon_btn")
+        remove_button.setFixedSize(22, 22)
         remove_button.setText("✕")
         remove_button.setToolTip("Remove stage from pipeline")
         remove_button.clicked.connect(lambda: on_delete_requested(self._stage.id))
@@ -101,13 +115,14 @@ class PipelineStageCard(QtWidgets.QFrame):
                 values=resolved_params,
                 on_change=self._on_params_changed,
             )
-            param_form = ParameterFormWidget(
+            self._param_form = ParameterFormWidget(
                 param_specs=module_cls.params,
                 initial_values=resolved_params,
                 on_values_changed=self._on_params_changed,
                 custom_widget=custom_widget,
+                theme_tokens=self._tokens,
             )
-            body_layout.addWidget(param_form)
+            body_layout.addWidget(self._param_form)
         else:
             empty_note = QtWidgets.QLabel("No configurable parameters.")
             empty_note.setProperty("role", "muted")
@@ -116,17 +131,34 @@ class PipelineStageCard(QtWidgets.QFrame):
         card_layout.addWidget(self._body_container)
         self._apply_collapsed_state()
 
+    def apply_theme_tokens(self, tokens: ThemeTokens) -> None:
+        """Re-tint the collapse chevron and nested parameter reset buttons."""
+        self._tokens = tokens
+        self._apply_collapsed_state()
+        if self._param_form is not None:
+            self._param_form.apply_theme_tokens(tokens)
+
     def _apply_collapsed_state(self) -> None:
-        """Show or hide the stage body and update the chevron symbol."""
+        """Show or hide the stage body and update the collapse arrow icon."""
         is_collapsed = self._stage.collapsed
         self._body_container.setVisible(not is_collapsed)
-        self._collapse_btn.setText("▸" if is_collapsed else "▾")
+        self._collapse_btn.setIcon(
+            make_chevron_icon(self._tokens, "down" if is_collapsed else "up")
+        )
+        self._collapse_btn.setToolTip(
+            "Expand stage settings" if is_collapsed else "Collapse stage settings"
+        )
 
     def _toggle_collapsed(self) -> None:
-        """Collapse or expand this card and persist the state."""
+        """Collapse or expand this card and persist the state without re-running inference."""
         self._stage.collapsed = not self._stage.collapsed
         self._apply_collapsed_state()
-        self._on_stage_mutated(self._stage.model_copy(deep=True))
+        callback = (
+            self._on_collapsed_changed
+            if self._on_collapsed_changed is not None
+            else self._on_stage_mutated
+        )
+        callback(self._stage.model_copy(deep=True))
 
     def _on_enabled_toggled(self, is_enabled: bool) -> None:
         """Toggle stage active state and notify the pipeline panel."""

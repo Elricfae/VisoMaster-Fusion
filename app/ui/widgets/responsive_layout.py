@@ -163,15 +163,18 @@ def fit_spinbox_to_text(
     *,
     min_sample: str,
 ) -> None:
-    """Size ``spinbox`` dynamically so ``text`` and spin arrows are never clipped."""
+    """Size ``spinbox`` dynamically to fit ``text`` cleanly without spin-arrow chrome."""
     spinbox.ensurePolished()
     metrics = spinbox.fontMetrics()
-    text_width = max(metrics.horizontalAdvance(text), metrics.horizontalAdvance(min_sample))
-    # Include frame border, horizontal QSS padding, up/down spin buttons, and slack.
-    needed_width = max(64, text_width + 48)
-    if spinbox.minimumWidth() != needed_width or spinbox.maximumWidth() != needed_width + 12:
+    text_width = max(
+        metrics.horizontalAdvance(text), metrics.horizontalAdvance(min_sample)
+    )
+    # Global QSS collapses spin buttons to 0px, so only border + text margins are needed.
+    needed_width = max(40, text_width + 20)
+    max_width = needed_width + 6
+    if spinbox.minimumWidth() != needed_width or spinbox.maximumWidth() != max_width:
         spinbox.setMinimumWidth(needed_width)
-        spinbox.setMaximumWidth(needed_width + 12)
+        spinbox.setMaximumWidth(max_width)
         spinbox.updateGeometry()
 
 

@@ -511,6 +511,9 @@ class TimelinePanel(QtWidgets.QWidget):
         self._duration_spin.setRange(1, 1_000_000)
         self._duration_spin.setSuffix(" f")
         self._duration_spin.setProperty("role", "mono")
+        self._duration_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if (dur_le := self._duration_spin.lineEdit()) is not None:
+            dur_le.setTextMargins(3, 0, 3, 0)
         self._duration_spin.setEnabled(False)
         self._duration_spin.setToolTip("Duration in frames — edit to resize")
         self._duration_spin.valueChanged.connect(
@@ -525,6 +528,9 @@ class TimelinePanel(QtWidgets.QWidget):
             QtCore.QTime(0, 0, 0), QtCore.QTime(23, 59, 59)
         )
         self._duration_time_edit.setProperty("role", "mono")
+        self._duration_time_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if (time_le := self._duration_time_edit.lineEdit()) is not None:
+            time_le.setTextMargins(3, 0, 3, 0)
         self._duration_time_edit.setEnabled(False)
         self._duration_time_edit.setToolTip(
             "Duration in HH:MM:SS — edit hours, minutes, or seconds"

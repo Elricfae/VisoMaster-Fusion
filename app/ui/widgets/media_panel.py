@@ -25,10 +25,12 @@ from app.ui.widgets.cards import (
     CardManager,
     CardSizePreset,
 )
+from app.ui.widgets.cards.card_delegate import THUMBNAIL_BYTES_ROLE
 from app.ui.widgets.media_filter_bar import MediaFilterBar
 from app.ui.widgets.media_scanner import MediaFolderScanWorker
 from app.ui.widgets.os_actions import reveal_in_file_explorer, trash_file_safely
 from app.ui.widgets.responsive_layout import FlowLayout, fit_spinbox_to_text
+from app.ui.widgets.setting_controls import configure_compact_spinbox
 
 logger = logging.getLogger(__name__)
 
@@ -36,19 +38,116 @@ ASSET_MIME_TYPE = "application/x-visomaster-asset-id"
 
 
 class _DraggableCardList(QtWidgets.QListWidget):
-    """QListWidget supporting dragging a media card onto the Timeline canvas."""
+    """QListWidget initiating threshold-based media card drags onto Timeline lanes."""
 
-    def startDrag(self, supported_actions: Qt.DropAction) -> None:
-        current = self.currentItem()
-        if current is None or bool(current.data(IS_GROUP_HEADER_ROLE)):
-            return
-        asset_id = str(current.data(Qt.ItemDataRole.UserRole) or "")
+    def __init__(
+        self,
+        theme_tokens: ThemeTokens | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = theme_tokens or ThemeTokens()
+        self._drag_start_pos: QtCore.QPoint | None = None
+        self._drag_item: QtWidgets.QListWidgetItem | None = None
+
+    def set_theme_tokens(self, tokens: ThemeTokens) -> None:
+        """Update theme colors used for the floating drag-preview card."""
+        self._tokens = tokens
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item is not None and not bool(item.data(IS_GROUP_HEADER_ROLE)):
+                self._drag_start_pos = pos
+                self._drag_item = item
+            else:
+                self._drag_start_pos = None
+                self._drag_item = None
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if (
+            event.buttons() & Qt.MouseButton.LeftButton
+            and self._drag_start_pos is not None
+            and self._drag_item is not None
+        ):
+            drag_dist = (
+                event.position().toPoint() - self._drag_start_pos
+            ).manhattanLength()
+            if drag_dist >= QtWidgets.QApplication.startDragDistance():
+                item = self._drag_item
+                self._drag_start_pos = None
+                self._drag_item = None
+                self._begin_asset_drag(item)
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        self._drag_start_pos = None
+        self._drag_item = None
+        super().mouseReleaseEvent(event)
+
+    def _build_drag_pixmap(self, item: QtWidgets.QListWidgetItem) -> QtGui.QPixmap:
+        """Render a compact themed preview card carried under the cursor while dragging."""
+        card_w, card_h = 216, 44
+        card_pix = QtGui.QPixmap(card_w, card_h)
+        card_pix.fill(Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(card_pix)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        bg = QtGui.QColor(self._tokens.bg_surface)
+        bg.setAlpha(235)
+        painter.setBrush(bg)
+        painter.setPen(QtGui.QPen(QtGui.QColor(self._tokens.accent), 2.0))
+        painter.drawRoundedRect(QtCore.QRectF(1, 1, card_w - 2, card_h - 2), 5.0, 5.0)
+
+        text_left = 8
+        raw_thumb = item.data(THUMBNAIL_BYTES_ROLE)
+        if isinstance(raw_thumb, (bytes, bytearray, memoryview)):
+            thumb_pm = QtGui.QPixmap()
+            if thumb_pm.loadFromData(bytes(raw_thumb)) and not thumb_pm.isNull():
+                thumb_rect = QtCore.QRect(5, 5, 60, 34)
+                scaled = thumb_pm.scaled(
+                    thumb_rect.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                draw_x = thumb_rect.x() + (thumb_rect.width() - scaled.width()) // 2
+                draw_y = thumb_rect.y() + (thumb_rect.height() - scaled.height()) // 2
+                painter.fillRect(thumb_rect, QtGui.QColor(self._tokens.bg_base))
+                painter.drawPixmap(draw_x, draw_y, scaled)
+                text_left = thumb_rect.right() + 7
+
+        title = item.text() or "Media"
+        badge = str(item.data(CARD_BADGE_ROLE) or "")
+        painter.setPen(QtGui.QColor(self._tokens.text_primary))
+        title_font = QtGui.QFont(self._tokens.font_family, 8, QtGui.QFont.Weight.Bold)
+        painter.setFont(title_font)
+        elided = QtGui.QFontMetrics(title_font).elidedText(
+            title, Qt.TextElideMode.ElideMiddle, max(40, card_w - text_left - 8)
+        )
+        painter.drawText(text_left, 18, elided)
+
+        painter.setPen(QtGui.QColor(self._tokens.text_secondary))
+        sub_font = QtGui.QFont(self._tokens.font_mono, 7)
+        painter.setFont(sub_font)
+        subtitle = f"{badge} · Drop on Timeline" if badge else "Drop on Timeline"
+        painter.drawText(text_left, 34, subtitle)
+        painter.end()
+        return card_pix
+
+    def _begin_asset_drag(self, item: QtWidgets.QListWidgetItem) -> None:
+        asset_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not asset_id:
             return
         mime = QtCore.QMimeData()
         mime.setData(ASSET_MIME_TYPE, asset_id.encode("utf-8"))
         drag = QtGui.QDrag(self)
         drag.setMimeData(mime)
+        drag.setPixmap(self._build_drag_pixmap(item))
+        drag.setHotSpot(QtCore.QPoint(18, 22))
         drag.exec(Qt.DropAction.CopyAction)
 
 
@@ -108,11 +207,6 @@ class MediaPanel(QtWidgets.QWidget):
         folder_btn.clicked.connect(self._on_import_folder)
         import_row.addWidget(folder_btn)
 
-        add_tl_btn = QtWidgets.QPushButton("+ Timeline")
-        add_tl_btn.setToolTip("Add selected media asset to the end of the timeline")
-        add_tl_btn.clicked.connect(self._on_add_selected_to_timeline)
-        import_row.addWidget(add_tl_btn)
-
         self._webcam_btn = QtWidgets.QToolButton()
         self._webcam_btn.setText("Webcam")
         self._webcam_btn.setCheckable(True)
@@ -121,7 +215,7 @@ class MediaPanel(QtWidgets.QWidget):
 
         self._cam_index_spin = QtWidgets.QSpinBox()
         self._cam_index_spin.setRange(0, 4)
-        fit_spinbox_to_text(self._cam_index_spin, "4", min_sample="00")
+        configure_compact_spinbox(self._cam_index_spin, "4", min_sample="00")
         self._cam_index_spin.setToolTip("Camera device index")
         import_row.addWidget(self._cam_index_spin)
         layout.addWidget(self._import_container)
@@ -137,8 +231,7 @@ class MediaPanel(QtWidgets.QWidget):
         self._scan_progress.hide()
         layout.addWidget(self._scan_progress)
 
-        self._card_list = _DraggableCardList()
-        self._card_list.setDragEnabled(True)
+        self._card_list = _DraggableCardList(theme_tokens=theme_tokens)
         self._card_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._card_list.customContextMenuRequested.connect(self._on_context_menu)
         self._card_list.itemClicked.connect(self._on_item_clicked)
@@ -161,6 +254,9 @@ class MediaPanel(QtWidgets.QWidget):
 
     def apply_theme_tokens(self, theme_tokens: ThemeTokens) -> None:
         self.card_manager.set_theme_tokens(theme_tokens)
+        self._card_list.set_theme_tokens(theme_tokens)
+        fit_spinbox_to_text(self._cam_index_spin, "4", min_sample="00")
+        self.filter_bar.refit_spinboxes()
 
     def configure_preferences(
         self,
@@ -444,17 +540,6 @@ class MediaPanel(QtWidgets.QWidget):
     def _on_webcam_toggled(self, active: bool) -> None:
         self._webcam_btn.setText("Webcam ON" if active else "Webcam")
         self.webcam_toggled.emit(active, int(self._cam_index_spin.value()))
-
-    def _selected_asset(self) -> MediaAsset | None:
-        item = self._card_list.currentItem()
-        if item is None or bool(item.data(IS_GROUP_HEADER_ROLE)):
-            return None
-        return self._assets_by_id.get(str(item.data(Qt.ItemDataRole.UserRole) or ""))
-
-    def _on_add_selected_to_timeline(self) -> None:
-        asset = self._selected_asset()
-        if asset is not None:
-            self.add_to_timeline_requested.emit(asset, "end")
 
     def _on_item_clicked(self, item: QtWidgets.QListWidgetItem) -> None:
         if bool(item.data(IS_GROUP_HEADER_ROLE)):

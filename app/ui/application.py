@@ -8,14 +8,17 @@ from pathlib import Path
 from PySide6 import QtWidgets
 
 from app import APP_NAME
+from app.core.console import log_info, log_warn
+from app.core.events import EventBus
 from app.core.paths import (
+    ensure_rt_engines_layout,
     get_default_workspace_path,
     get_recordings_dir,
     get_settings_dir,
     get_temp_files_dir,
     get_workspaces_dir,
 )
-from app.engine.backends import BackendRuntime
+from app.engine.backends import BackendRuntime, clamp_gpu_id
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import PipelineExecutor
 from app.storage.app_repo import AppRepository
@@ -48,11 +51,14 @@ def run_application(
     qt_app = QtWidgets.QApplication(qt_args or [APP_NAME])
     qt_app.setApplicationName(APP_NAME)
 
-    # Ensure portable project-root storage directories exist on startup.
+    # Ensure portable project-root storage and RT-Engines directories exist on startup.
     get_settings_dir()
     get_workspaces_dir()
     get_recordings_dir()
     get_temp_files_dir()
+    ensure_rt_engines_layout()
+
+    event_bus = EventBus()
 
     app_repo = AppRepository()
     app_settings = app_repo.load_app_settings()
@@ -69,13 +75,40 @@ def run_application(
             logger.warning(
                 "Module load warning (%s): %s", warning.module_path, warning.reason
             )
+            log_warn("Registry", f"{warning.module_path}: {warning.reason}")
 
     runtime = BackendRuntime(
         gpu_id=app_settings.gpu_id,
         preferred_provider=app_settings.execution_provider,
         intra_op_threads=app_settings.ort_intra_op_threads,
         inter_op_threads=app_settings.ort_inter_op_threads,
+        event_bus=event_bus,
     )
+
+    # Sanitize persisted GPU ordinal or unavailable provider so startup never fails.
+    safe_gpu_id = clamp_gpu_id(app_settings.gpu_id)
+    selectable_keys = {key for _label, key in runtime.list_selectable_providers()}
+    safe_provider = (
+        app_settings.execution_provider
+        if app_settings.execution_provider in selectable_keys
+        else "auto"
+    )
+    if (
+        safe_gpu_id != app_settings.gpu_id
+        or safe_provider != app_settings.execution_provider
+    ):
+        app_settings = app_settings.model_copy(
+            update={"gpu_id": safe_gpu_id, "execution_provider": safe_provider}
+        )
+        app_repo.save_app_settings(app_settings)
+        runtime.apply_settings(app_settings)
+
+    log_info(
+        "App",
+        f"Starting {APP_NAME} | provider={app_settings.execution_provider} "
+        f"| gpu={app_settings.gpu_id} | modules={len(registry.list_modules())}",
+    )
+
     executor = PipelineExecutor(registry=registry, runtime=runtime)
 
     initial_project = _resolve_initial_project_path(project_path, app_repo)
@@ -87,6 +120,7 @@ def run_application(
         runtime=runtime,
         executor=executor,
         initial_project_path=initial_project,
+        event_bus=event_bus,
     )
     window.show_initial()
     return int(qt_app.exec())

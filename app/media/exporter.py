@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from app.core.models import (
+    DetectedFaceRecord,
     ExportProfile,
     JobRecord,
     KeyframeRecord,
@@ -155,6 +156,7 @@ class _ExportFrameRenderer:
         keyframes: Sequence[KeyframeRecord],
         width: int,
         height: int,
+        detected_faces: Sequence[DetectedFaceRecord] = (),
     ) -> None:
         self._compositor = compositor
         self._executor = executor
@@ -164,6 +166,7 @@ class _ExportFrameRenderer:
         self._stages = stages
         self._persons = persons
         self._keyframes = keyframes
+        self._detected_faces = tuple(detected_faces)
         self._width = width
         self._height = height
         self._has_keyframes = bool(keyframes)
@@ -218,6 +221,7 @@ class _ExportFrameRenderer:
             stages=self._stages,
             persons=self._persons,
             keyframes=self._keyframes,
+            detected_faces=self._detected_faces,
         )
         pair = (composed, result_ctx.frame_rgb)
         if cache_key is not None:
@@ -252,6 +256,7 @@ class VideoExporter:
         stages = project_repo.list_pipeline_stages()
         persons = project_repo.list_persons()
         keyframes = project_repo.list_keyframes()
+        detected_faces = project_repo.list_detected_faces()
 
         if not clips:
             raise ValueError("Cannot export an empty timeline with no clips.")
@@ -285,6 +290,7 @@ class VideoExporter:
             keyframes=keyframes,
             width=width,
             height=height,
+            detected_faces=detected_faces,
         )
 
         start_time = time.perf_counter()
@@ -660,10 +666,12 @@ class JobQueueRunner:
         registry: ModuleRegistry,
         runtime: BackendRuntime,
         on_job_updated: Callable[[], None] | None = None,
+        executor: PipelineExecutor | None = None,
     ) -> None:
         self._app_repo = app_repo
         self._registry = registry
         self._runtime = runtime
+        self._shared_executor = executor
         self._on_job_updated = on_job_updated
         self._cancel_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
@@ -710,8 +718,16 @@ class JobQueueRunner:
 
     def _run_queued_jobs(self) -> None:
         """Process queued jobs headlessly from their frozen ``.viso`` snapshots."""
+        from app.engine.backends import grouped_launch
+
+        grouped_launch.ignore_recordings()
         exporter = VideoExporter()
-        executor = PipelineExecutor(self._registry, self._runtime)
+        owns_executor = self._shared_executor is None
+        executor = (
+            self._shared_executor
+            if self._shared_executor is not None
+            else PipelineExecutor(self._registry, self._runtime)
+        )
         try:
             for job in reversed(self._app_repo.list_jobs()):
                 if job.status != "queued":
@@ -756,7 +772,8 @@ class JobQueueRunner:
                     )
                 self._notify()
         finally:
-            executor.unload_all()
+            if owns_executor:
+                executor.unload_all()
 
     def _notify(self) -> None:
         if self._on_job_updated is not None:

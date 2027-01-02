@@ -131,6 +131,7 @@ class TimelineCanvas(QtWidgets.QWidget):
         self._drag_modified = False
         self._snap_guide_frame: int | None = None
         self._drop_guide_frame: int | None = None
+        self._drop_hover_active = False
 
         self._trimming_clip_id: str | None = None
         self._trim_edge: Literal["left", "right"] | None = None
@@ -208,8 +209,15 @@ class TimelineCanvas(QtWidgets.QWidget):
         self._thumb_flush_timer.start()
 
     def set_playhead(self, frame_index: int) -> None:
-        self._playhead_frame = max(0, int(frame_index))
-        self.update()
+        clamped = max(0, int(frame_index))
+        old_x = self.frame_to_x(self._playhead_frame)
+        new_x = self.frame_to_x(clamped)
+        self._playhead_frame = clamped
+        if old_x == new_x:
+            return
+        canvas_h = max(1, self.height())
+        self.update(QtCore.QRect(old_x - 10, 0, 21, canvas_h))
+        self.update(QtCore.QRect(new_x - 10, 0, 21, canvas_h))
 
     def set_data(
         self,
@@ -547,7 +555,9 @@ class TimelineCanvas(QtWidgets.QWidget):
         )
 
         frame_step = self._choose_ruler_step_frames()
-        start_frame = (self.x_to_frame(visible_rect.left()) // frame_step) * frame_step
+        # Pad left so timecode labels beginning left of a narrow playhead dirty rect redraw cleanly.
+        ruler_left = max(0, visible_rect.left() - 96)
+        start_frame = (self.x_to_frame(ruler_left) // frame_step) * frame_step
         end_frame = self.x_to_frame(visible_rect.right()) + frame_step
         painter.setFont(QtGui.QFont(self._tokens.font_mono, 8))
         for frame in range(max(0, start_frame), end_frame, frame_step):
@@ -778,10 +788,26 @@ class TimelineCanvas(QtWidgets.QWidget):
         painter.drawLine(guide_x, _RULER_HEIGHT_PX, guide_x, self.height())
 
     def _paint_drop_guide(self, painter: QtGui.QPainter) -> None:
+        accent = QtGui.QColor(self._tokens.accent)
+        if self._drop_hover_active and (
+            self._lane_role == "preview" or not self._clips
+        ):
+            track_rect = QtCore.QRectF(
+                2.0,
+                float(_TRACK_TOP_PX),
+                float(max(12, self.width() - 4)),
+                float(_TRACK_HEIGHT_PX),
+            )
+            fill = QtGui.QColor(accent)
+            fill.setAlpha(28)
+            painter.fillRect(track_rect, fill)
+            painter.setPen(QtGui.QPen(accent, 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(track_rect, 4.0, 4.0)
+
         if self._drop_guide_frame is None:
             return
         guide_x = self.frame_to_x(self._drop_guide_frame)
-        accent = QtGui.QColor(self._tokens.accent)
         painter.setPen(QtGui.QPen(accent, 2.0, Qt.PenStyle.DashLine))
         painter.drawLine(guide_x, _RULER_HEIGHT_PX, guide_x, self.height())
         painter.setBrush(accent)
@@ -930,31 +956,41 @@ class TimelineCanvas(QtWidgets.QWidget):
             return mime.hasFormat(ASSET_MIME_TYPE)
         return mime.hasFormat(ASSET_MIME_TYPE) or mime.hasFormat(PREVIEW_CLIP_MIME_TYPE)
 
+    def _drop_frame_for_x(self, pixel_x: float) -> int:
+        """Resolve drop target frame, snapping cleanly to frame 0 on an empty track."""
+        if not self._clips:
+            return 0
+        return self.x_to_frame(pixel_x)
+
     def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
         if self._accepts_drop_mime(event.mimeData()):
+            self._drop_hover_active = True
             if self._lane_role == "editor":
-                self._drop_guide_frame = self.x_to_frame(event.position().x())
-                self.update()
+                self._drop_guide_frame = self._drop_frame_for_x(event.position().x())
+            self.update()
             event.acceptProposedAction()
 
     def dragMoveEvent(self, event: QtGui.QDragMoveEvent) -> None:
         if self._accepts_drop_mime(event.mimeData()):
+            self._drop_hover_active = True
             if self._lane_role == "editor":
-                self._drop_guide_frame = self.x_to_frame(event.position().x())
-                self.update()
+                self._drop_guide_frame = self._drop_frame_for_x(event.position().x())
+            self.update()
             event.acceptProposedAction()
 
     def dragLeaveEvent(self, event: QtGui.QDragLeaveEvent) -> None:
-        if self._drop_guide_frame is not None:
+        if self._drop_guide_frame is not None or self._drop_hover_active:
             self._drop_guide_frame = None
+            self._drop_hover_active = False
             self.update()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QtGui.QDropEvent) -> None:
         self._drop_guide_frame = None
+        self._drop_hover_active = False
         self.update()
         mime = event.mimeData()
-        drop_frame = self.x_to_frame(event.position().x())
+        drop_frame = self._drop_frame_for_x(event.position().x())
 
         if self._lane_role == "editor" and mime.hasFormat(PREVIEW_CLIP_MIME_TYPE):
             raw = bytes(mime.data(PREVIEW_CLIP_MIME_TYPE).data())

@@ -9,11 +9,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from app.core.models import PersonRecord
     from app.engine.backends import BackendRuntime
 
 
@@ -124,12 +126,46 @@ ParamSpec = (
 
 @dataclass(frozen=True)
 class ModelAsset:
-    """External weight file required by a module under ``model_assets/``."""
+    """Self-contained weight file and backend metadata declared in a module's ``models.py``."""
 
     relative_path: str
+    id: str = ""
     download_url: str = ""
     sha256: str = ""
     license_note: str = ""
+    multipart_urls: tuple[str, ...] = ()
+    trt_allowed_precisions: tuple[str, ...] = ("FP16", "FP32")
+    trt_default_precision: str = "FP16"
+    trt_default_opt_level: int = 3
+    trt_is_dynamic: bool = False
+    trt_profile_min_shapes: str = ""
+    trt_profile_opt_shapes: str = ""
+    trt_profile_max_shapes: str = ""
+    trt_grouped_launch: bool = False
+    trt_context_memory_sharing: bool = False
+    trt_rtx_enabled: bool = True
+    trt_rtx_precision: str = "FP16"
+    trt_rtx_fixed_dims: tuple[tuple[str, int], ...] = ()
+    trt_rtx_grouped_launch: bool = False
+
+    @property
+    def cache_key(self) -> str:
+        """Return a stable cache identifier derived from ``id`` or the filename stem."""
+        return self.id or Path(self.relative_path).stem
+
+
+@dataclass(frozen=True)
+class LoadedModelStats:
+    """Runtime residency and VRAM telemetry reported by a loaded module."""
+
+    module_id: str
+    module_name: str
+    model_name: str
+    provider: str
+    precision: str = ""
+    uses_cuda_graph: bool = False
+    estimated_vram_mb: int = 0
+    load_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -157,8 +193,15 @@ class DetectedFaceData:
     landmarks_5: np.ndarray | None = None
     embedding: np.ndarray | None = None
     matched_person_id: str | None = None
+    matched_similarity: float = 0.0
+    affine_matrix: np.ndarray | None = None
+    crop_size: int = 512
+    aligned_face: np.ndarray | None = None
     swapped_crop: np.ndarray | None = None
     face_mask: np.ndarray | None = None
+    swapped_crop_gpu: Any = None
+    face_mask_gpu: Any = None
+    composited: bool = False
 
 
 @dataclass
@@ -167,10 +210,32 @@ class PipelineContext:
 
     frame_rgb: np.ndarray
     frame_index: int = 0
+    frame_gpu_chw: Any = None
+    device: str = "cpu"
     faces: list[DetectedFaceData] = field(default_factory=list)
     capabilities: set[str] = field(default_factory=lambda: {"frame"})
     active_face_index: int | None = None
+    active_person_id: str | None = None
+    persons_by_id: dict[str, PersonRecord] = field(default_factory=dict)
+    person_target_embeddings: dict[str, list[np.ndarray]] = field(default_factory=dict)
+    person_source_embeddings: dict[str, np.ndarray] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def active_face(self) -> DetectedFaceData | None:
+        """Return the face currently being processed inside a Person sub-pipeline."""
+        if self.active_face_index is None:
+            return None
+        if 0 <= self.active_face_index < len(self.faces):
+            return self.faces[self.active_face_index]
+        return None
+
+    @property
+    def active_source_embedding(self) -> np.ndarray | None:
+        """Return the source identity embedding for the currently active Person."""
+        if not self.active_person_id:
+            return None
+        return self.person_source_embeddings.get(self.active_person_id)
 
 
 class BaseModule(ABC):
@@ -216,6 +281,9 @@ class BaseModule(ABC):
     def load(self, runtime: BackendRuntime) -> None:
         """Load model weights or initialize runtime resources (override when needed)."""
 
+    def warmup(self, runtime: BackendRuntime) -> None:
+        """Optional warmup hook for triggering lazy dynamic-shape engine compilation."""
+
     @abstractmethod
     def process(
         self, context: PipelineContext, param_values: Mapping[str, Any]
@@ -224,3 +292,7 @@ class BaseModule(ABC):
 
     def unload(self) -> None:
         """Release GPU memory, ONNX sessions, or other handles (override when needed)."""
+
+    def get_runtime_stats(self) -> list[LoadedModelStats]:
+        """Return telemetry for every model session currently loaded by this module."""
+        return []

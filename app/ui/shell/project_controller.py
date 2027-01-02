@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
+import threading
 import time
 from typing import Literal
 
@@ -11,6 +14,7 @@ import numpy as np
 from PySide6 import QtCore
 
 from app.core.models import (
+    DetectedFaceRecord,
     ExportProfile,
     MediaAsset,
     PersonRecord,
@@ -21,7 +25,14 @@ from app.core.models import (
     TimelineTransition,
 )
 from app.engine.contracts import PipelineContext
-from app.engine.pipeline import PipelineExecutor
+from app.engine.enrollment import FaceEnrollmentService
+from app.engine.helpers.embedding import encode_embedding_b64
+from app.engine.pipeline import (
+    PipelineExecutor,
+    build_default_person_pipeline,
+    build_default_pipeline,
+    capabilities_after_stages,
+)
 from app.engine.workers import PreviewWorker
 from app.media.frame_source import normalize_media_path
 from app.media.timeline_ops import (
@@ -61,6 +72,11 @@ class _WorkerSignalBridge(QtCore.QObject):
 
     frame_ready = QtCore.Signal(object, object, float, int)
     error_occurred = QtCore.Signal(str)
+    source_enrolled = QtCore.Signal(str, str, object, bytes)
+    frame_face_captured = QtCore.Signal(str, object)
+    quick_scan_progress = QtCore.Signal(int, int)
+    quick_scan_finished = QtCore.Signal(object)
+    enrollment_error = QtCore.Signal(str)
 
 
 class ProjectController(QtCore.QObject):
@@ -102,10 +118,23 @@ class ProjectController(QtCore.QObject):
         self._last_playback_status_sec = 0.0
         self._refit_next_frame = False
         self._export_in_progress = False
+        self._scan_in_progress = False
+        self._scan_cancel_event = threading.Event()
+        self._enrollment_service = FaceEnrollmentService(self._executor)
+        self._pending_pipeline_stages: list[PipelineStageConfig] | None = None
+        self._pipeline_save_timer = QtCore.QTimer(self)
+        self._pipeline_save_timer.setSingleShot(True)
+        self._pipeline_save_timer.setInterval(350)
+        self._pipeline_save_timer.timeout.connect(self.flush_pending_pipeline_save)
 
         self._worker_bridge = _WorkerSignalBridge(self)
         self._worker_bridge.frame_ready.connect(self._on_preview_ready)
         self._worker_bridge.error_occurred.connect(self._on_preview_error)
+        self._worker_bridge.source_enrolled.connect(self._on_source_enrolled)
+        self._worker_bridge.frame_face_captured.connect(self._on_frame_face_captured)
+        self._worker_bridge.quick_scan_progress.connect(self._on_quick_scan_progress)
+        self._worker_bridge.quick_scan_finished.connect(self._on_quick_scan_finished)
+        self._worker_bridge.enrollment_error.connect(self._on_enrollment_error)
         self._preview_worker = PreviewWorker(
             executor=self._executor,
             on_result=self._worker_bridge.frame_ready.emit,
@@ -134,8 +163,16 @@ class ProjectController(QtCore.QObject):
         self._persons_panel.person_updated.connect(self._on_person_upserted)
         self._persons_panel.person_deleted.connect(self._on_person_deleted)
         self._persons_panel.person_selected.connect(self._on_person_selected)
+        self._persons_panel.source_face_selected.connect(self._on_source_face_selected)
+        self._persons_panel.capture_frame_face_requested.connect(
+            self._on_capture_frame_face_requested
+        )
+        self._persons_panel.quick_scan_requested.connect(self._on_quick_scan_requested)
 
         self._pipeline_panel.pipeline_changed.connect(self._on_pipeline_changed)
+        self._pipeline_panel.pipeline_ui_state_changed.connect(
+            self._on_pipeline_ui_state_changed
+        )
 
         self._timeline_panel.active_target_changed.connect(
             self._on_active_target_requested
@@ -245,6 +282,7 @@ class ProjectController(QtCore.QObject):
             stages=tuple(self.project_repo.list_pipeline_stages()),
             persons=tuple(self.project_repo.list_persons()),
             keyframes=tuple(self.project_repo.list_keyframes()),
+            detected_faces=tuple(self.project_repo.list_detected_faces()),
         )
 
     def _reconcile_editor_project_fps(self) -> None:
@@ -307,6 +345,7 @@ class ProjectController(QtCore.QObject):
 
     def open_project(self, project_path: Path) -> None:
         """Open or create a ``.viso`` project and refresh every panel."""
+        self.flush_pending_pipeline_save()
         self.project_repo = ProjectRepository(project_path)
         self._preview_session.clear()
         self._last_raw_frame = None
@@ -315,6 +354,9 @@ class ProjectController(QtCore.QObject):
         self._reconcile_editor_project_fps()
         self._reconcile_editor_crossfades()
         self.playback.bind_project(self.project_repo, self._snapshot)
+        if not self._export_in_progress:
+            active_module_ids = {s.module_id for s in self._snapshot.stages if s.enabled}
+            self._unload_unused_async(active_module_ids)
         self._app_repo.record_recent_project(project_path, self._snapshot.settings.name)
         self._sync_preview_state()
         self._push_snapshot_to_panels()
@@ -331,10 +373,19 @@ class ProjectController(QtCore.QObject):
         )
         self.status_message.emit(f"Opened {project_path.name}")
 
-    def refresh_panels(self, selected_person_id: str | None = None) -> None:
-        """Rebuild the in-memory snapshot after a DB mutation and update UI views."""
+    def refresh_panels(
+        self,
+        selected_person_id: str | None = None,
+        *,
+        media: bool = True,
+        persons: bool = True,
+        pipeline: bool = True,
+        timeline: bool = True,
+    ) -> None:
+        """Rebuild the in-memory snapshot after a DB mutation and update affected views."""
         if self.project_repo is None:
             return
+        self.flush_pending_pipeline_save()
         self._snapshot = self._build_snapshot()
         self.playback.update_editor_snapshot(self._snapshot)
 
@@ -348,30 +399,53 @@ class ProjectController(QtCore.QObject):
                     self.playback.set_active_target(
                         "editor", request_frame=True, force_emit=True
                     )
-            else:
+            elif media or persons or pipeline:
                 self._preview_session.asset = refreshed
-                self._sync_preview_state()
+                preview_snap = self._preview_session.build_snapshot(self._snapshot)
+                self.playback.update_preview_snapshot(preview_snap)
+                if media:
+                    self._sync_preview_state()
 
-        self._push_snapshot_to_panels(selected_person_id=selected_person_id)
+        self._push_snapshot_to_panels(
+            selected_person_id=selected_person_id,
+            media=media,
+            persons=persons,
+            pipeline=pipeline,
+            timeline=timeline,
+        )
 
-    def _push_snapshot_to_panels(self, selected_person_id: str | None = None) -> None:
-        """Render the cached snapshot onto panels (thumbnails stay strictly lazy!)."""
+    def _push_snapshot_to_panels(
+        self,
+        selected_person_id: str | None = None,
+        *,
+        media: bool = True,
+        persons: bool = True,
+        pipeline: bool = True,
+        timeline: bool = True,
+    ) -> None:
+        """Render the cached snapshot onto affected panels (thumbnails stay lazy)."""
         if self._snapshot is None:
             return
         assets_list = list(self._snapshot.assets_by_id.values())
-        self._media_panel.set_assets(assets_list)
-        self._persons_panel.set_persons(self._snapshot.persons)
-        self._pipeline_panel.set_data(
-            stages=self._snapshot.stages,
-            persons=self._snapshot.persons,
-            selected_person_id=selected_person_id,
-        )
-        self._timeline_panel.set_timeline_data(
-            clips=self._snapshot.clips,
-            assets=assets_list,
-            frames_per_second=self._snapshot.settings.frames_per_second,
-            transitions=self._snapshot.transitions,
-        )
+        if media:
+            self._media_panel.set_assets(assets_list)
+        if persons:
+            self._persons_panel.set_persons(
+                self._snapshot.persons, self._snapshot.detected_faces
+            )
+        if pipeline:
+            self._pipeline_panel.set_data(
+                stages=self._snapshot.stages,
+                persons=self._snapshot.persons,
+                selected_person_id=selected_person_id,
+            )
+        if timeline:
+            self._timeline_panel.set_timeline_data(
+                clips=self._snapshot.clips,
+                assets=assets_list,
+                frames_per_second=self._snapshot.settings.frames_per_second,
+                transitions=self._snapshot.transitions,
+            )
 
     @property
     def is_export_in_progress(self) -> bool:
@@ -386,6 +460,8 @@ class ProjectController(QtCore.QObject):
         """Reload in-memory snapshot and UI panels after external SQLite edits."""
         if self.project_repo is None:
             return None
+        self._pipeline_save_timer.stop()
+        self._pending_pipeline_stages = None
         self._snapshot = self._build_snapshot()
         self._reconcile_editor_project_fps()
         self._reconcile_editor_crossfades()
@@ -393,7 +469,40 @@ class ProjectController(QtCore.QObject):
         self._refresh_editor_frame_if_idle()
         return self._snapshot.settings if self._snapshot is not None else None
 
+    def flush_pending_pipeline_save(self) -> None:
+        """Immediately persist any debounced pipeline stage edits into SQLite."""
+        self._pipeline_save_timer.stop()
+        pending = self._pending_pipeline_stages
+        self._pending_pipeline_stages = None
+        if pending is not None and self.project_repo is not None:
+            self.project_repo.sync_pipeline_stages(pending)
+
+    def _schedule_pipeline_save(self, stages: Sequence[PipelineStageConfig]) -> None:
+        self._pending_pipeline_stages = [stage.model_copy(deep=True) for stage in stages]
+        self._pipeline_save_timer.start()
+
+    def _unload_unused_async(self, active_module_ids: set[str]) -> None:
+        """Unload unused models off the Qt main thread so inference locks never stall UI."""
+        if not self._executor.has_unused_modules(active_module_ids):
+            return
+        ids_copy = set(active_module_ids)
+        threading.Thread(
+            target=self._executor.unload_unused,
+            args=(ids_copy,),
+            name="VisoMasterUnloadUnused",
+            daemon=True,
+        ).start()
+
+    def reprocess_current_frame(self) -> None:
+        """Re-run the active pipeline on the currently displayed frame when paused."""
+        if self._last_raw_frame is not None and not self.playback.clock.is_playing:
+            self._on_direct_frame_requested(
+                self._last_raw_frame, self._last_frame_index
+            )
+
     def shutdown(self) -> None:
+        self.flush_pending_pipeline_save()
+        self._scan_cancel_event.set()
         self._media_panel.shutdown_scanner()
         self.playback.shutdown()
         self._preview_worker.shutdown()
@@ -418,7 +527,9 @@ class ProjectController(QtCore.QObject):
             added_assets.append(asset)
 
         if added_assets:
-            self.refresh_panels()
+            self.refresh_panels(
+                media=True, persons=False, pipeline=False, timeline=False
+            )
 
     def _on_asset_deleted(self, asset_id: str) -> None:
         if self.project_repo is not None:
@@ -637,7 +748,9 @@ class ProjectController(QtCore.QObject):
                         self.project_repo.upsert_transition(
                             trans.model_copy(update={"duration_frames": actual_ov})
                         )
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
 
     def _insert_segment_into_editor(
         self,
@@ -693,7 +806,9 @@ class ProjectController(QtCore.QObject):
             update={"timeline_start_frame": safe_start}
         )
         self.project_repo.upsert_clip(final_clip)
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
         if activate_editor:
             self.playback.set_active_target("editor", request_frame=False)
             self.playback.seek_to_frame(safe_start, target="editor")
@@ -832,7 +947,9 @@ class ProjectController(QtCore.QObject):
         if parts is not None:
             self.project_repo.upsert_clip(parts[0])
             self.project_repo.upsert_clip(parts[1])
-            self.refresh_panels()
+            self.refresh_panels(
+                media=False, persons=False, pipeline=False, timeline=True
+            )
         else:
             self.status_message.emit("Move playhead inside a clip to split")
 
@@ -857,7 +974,9 @@ class ProjectController(QtCore.QObject):
                     clip.duration_frames,
                 )
                 self.project_repo.upsert_clip(duplicate_clip_at_frame(clip, safe_start))
-                self.refresh_panels()
+                self.refresh_panels(
+                    media=False, persons=False, pipeline=False, timeline=True
+                )
                 break
 
     def _on_clip_paste(self, target_frame: int) -> None:
@@ -876,7 +995,9 @@ class ProjectController(QtCore.QObject):
         self.project_repo.upsert_clip(
             duplicate_clip_at_frame(self._clipboard_clip, safe_start)
         )
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
 
     def _on_clip_mute_toggled(self, clip_id: str) -> None:
         if self.project_repo is None or self._snapshot is None:
@@ -886,7 +1007,9 @@ class ProjectController(QtCore.QObject):
                 self.project_repo.upsert_clip(
                     clip.model_copy(update={"muted": not clip.muted})
                 )
-                self.refresh_panels()
+                self.refresh_panels(
+                    media=False, persons=False, pipeline=False, timeline=True
+                )
                 break
 
     def _on_clip_reveal(self, clip_id: str) -> None:
@@ -904,7 +1027,9 @@ class ProjectController(QtCore.QObject):
             self.project_repo.delete_clip(clip_id)
             self._snapshot = self._build_snapshot()
             self._reconcile_editor_project_fps()
-            self.refresh_panels()
+            self.refresh_panels(
+                media=False, persons=False, pipeline=False, timeline=True
+            )
 
     def _refresh_editor_frame_if_idle(self) -> None:
         if (
@@ -933,7 +1058,9 @@ class ProjectController(QtCore.QObject):
                 incoming_clip_id=selected.id,
             )
             self.project_repo.upsert_transition(transition)
-            self.refresh_panels()
+            self.refresh_panels(
+                media=False, persons=False, pipeline=False, timeline=True
+            )
             self._refresh_editor_frame_if_idle()
             return
         if trans_kind == "fade_out":
@@ -944,7 +1071,9 @@ class ProjectController(QtCore.QObject):
                 outgoing_clip_id=selected.id,
             )
             self.project_repo.upsert_transition(transition)
-            self.refresh_panels()
+            self.refresh_panels(
+                media=False, persons=False, pipeline=False, timeline=True
+            )
             self._refresh_editor_frame_if_idle()
             return
 
@@ -984,7 +1113,9 @@ class ProjectController(QtCore.QObject):
             for clip in updated_clips:
                 self.project_repo.upsert_clip(clip)
             self.project_repo.upsert_transition(clamped_trans)
-            self.refresh_panels()
+            self.refresh_panels(
+                media=False, persons=False, pipeline=False, timeline=True
+            )
             self._refresh_editor_frame_if_idle()
             return
 
@@ -1008,7 +1139,9 @@ class ProjectController(QtCore.QObject):
             incoming_clip_id=next_clip.id if next_clip else None,
         )
         self.project_repo.upsert_transition(transition)
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
         self._refresh_editor_frame_if_idle()
 
     def _on_transition_updated(self, transition: TimelineTransition) -> None:
@@ -1030,7 +1163,9 @@ class ProjectController(QtCore.QObject):
             for clip in updated_clips:
                 self.project_repo.upsert_clip(clip)
             self.project_repo.upsert_transition(clamped_trans)
-            self.refresh_panels()
+            self.refresh_panels(
+                media=False, persons=False, pipeline=False, timeline=True
+            )
             self._refresh_editor_frame_if_idle()
             return
 
@@ -1039,7 +1174,9 @@ class ProjectController(QtCore.QObject):
             for clip in restored_clips:
                 self.project_repo.upsert_clip(clip)
         self.project_repo.upsert_transition(transition)
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
         self._refresh_editor_frame_if_idle()
 
     def _on_transition_deleted(self, transition_id: str) -> None:
@@ -1053,7 +1190,9 @@ class ProjectController(QtCore.QObject):
             for clip in restored_clips:
                 self.project_repo.upsert_clip(clip)
         self.project_repo.delete_transition(transition_id)
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
         self._refresh_editor_frame_if_idle()
 
     def _on_clear_transitions(self, clip_id: str) -> None:
@@ -1073,7 +1212,9 @@ class ProjectController(QtCore.QObject):
         if clips_changed:
             for clip in working_clips:
                 self.project_repo.upsert_clip(clip)
-        self.refresh_panels()
+        self.refresh_panels(
+            media=False, persons=False, pipeline=False, timeline=True
+        )
         self._refresh_editor_frame_if_idle()
 
     # --- Persons, Pipeline, Thumbnails, Export & Off-Thread Previews ----------
@@ -1081,7 +1222,17 @@ class ProjectController(QtCore.QObject):
     def _on_person_upserted(self, person: PersonRecord) -> None:
         if self.project_repo is not None:
             self.project_repo.upsert_person(person)
-            self.refresh_panels(selected_person_id=person.id)
+            self.refresh_panels(
+                selected_person_id=person.id,
+                media=False,
+                persons=True,
+                pipeline=True,
+                timeline=False,
+            )
+            if self._last_raw_frame is not None and not self.playback.clock.is_playing:
+                self._on_direct_frame_requested(
+                    self._last_raw_frame, self._last_frame_index
+                )
 
     def _on_person_deleted(self, person_id: str) -> None:
         if self.project_repo is not None:
@@ -1096,22 +1247,339 @@ class ProjectController(QtCore.QObject):
                 selected_person_id=person_id,
             )
 
-    def _on_pipeline_changed(self, stages: Sequence[PipelineStageConfig]) -> None:
+    def _on_source_face_selected(self, person_id: str, image_path: str) -> None:
+        """Extract ArcFace source embedding and face crop off the Qt main thread."""
+        self.status_message.emit(
+            f"Extracting source face identity from '{Path(image_path).name}'..."
+        )
+
+        def _worker() -> None:
+            try:
+                embedding, thumb_jpeg, _bbox = (
+                    self._enrollment_service.extract_source_identity(Path(image_path))
+                )
+                self._worker_bridge.source_enrolled.emit(
+                    person_id, image_path, embedding, thumb_jpeg
+                )
+            except Exception as exc:
+                self._worker_bridge.enrollment_error.emit(str(exc))
+
+        threading.Thread(
+            target=_worker, name="VisoMasterSourceEnroll", daemon=True
+        ).start()
+
+    def _on_source_enrolled(
+        self,
+        person_id: str,
+        image_path: str,
+        embedding: np.ndarray,
+        thumb_jpeg: bytes,
+    ) -> None:
+        """Persist source embedding, auto-seed swap pipeline if empty, and re-render."""
         if self.project_repo is None or self._snapshot is None:
             return
-        partitions: dict[tuple[str, str | None], list[PipelineStageConfig]] = {
-            ("global_pre", None): [],
-            ("global_post", None): [],
-        }
-        for person in self._snapshot.persons:
-            partitions[("person", person.id)] = []
-        for stage in stages:
-            partitions.setdefault((stage.scope, stage.person_id), []).append(stage)
-        for (scope, person_id), slice_stages in partitions.items():
-            self.project_repo.replace_pipeline_stages(scope, person_id, slice_stages)
-        self._snapshot = self._build_snapshot()
-        self.playback.update_editor_snapshot(self._snapshot)
-        self._sync_preview_state()
+        person = next((p for p in self._snapshot.persons if p.id == person_id), None)
+        if person is None:
+            return
+
+        updated_identity = dict(person.source_identity)
+        updated_identity["reference_image_path"] = image_path
+        updated_identity["thumbnail_b64"] = base64.b64encode(thumb_jpeg).decode("ascii")
+        updated_identity["embedding_b64"] = encode_embedding_b64(embedding)
+        updated_identity["embedding_model_id"] = "inswapper-arcface"
+        has_targets = any(
+            df.person_id == person_id for df in self._snapshot.detected_faces
+        )
+        if "match_any_face" not in updated_identity:
+            updated_identity["match_any_face"] = not has_targets
+
+        self.project_repo.upsert_person(
+            person.model_copy(update={"source_identity": updated_identity})
+        )
+
+        # Ensure global_pre provides faces, landmarks_5, and embeddings for swapping.
+        existing_global_pre = sorted(
+            (s for s in self._snapshot.stages if s.scope == "global_pre"),
+            key=lambda s: s.position,
+        )
+        global_caps = capabilities_after_stages(
+            existing_global_pre, self._executor.registry, {"frame"}
+        )
+        updated_global_pre = list(existing_global_pre)
+        global_changed = False
+
+        if not existing_global_pre:
+            default_global = build_default_pipeline(self._executor.registry)
+            if default_global:
+                updated_global_pre = default_global
+                global_changed = True
+        else:
+            if "faces" not in global_caps or "landmarks_5" not in global_caps:
+                det_cls = self._executor.registry.get_module_class("retinaface")
+                if det_cls is not None and not any(
+                    s.module_id == "retinaface" for s in updated_global_pre
+                ):
+                    updated_global_pre.insert(
+                        0,
+                        PipelineStageConfig(
+                            scope="global_pre",
+                            module_id="retinaface",
+                            position=0,
+                            params=det_cls.get_default_params(),
+                        ),
+                    )
+                    global_changed = True
+            if "embeddings" not in global_caps:
+                rec_cls = self._executor.registry.get_module_class("inswapper-arcface")
+                if rec_cls is not None and not any(
+                    s.module_id == "inswapper-arcface" for s in updated_global_pre
+                ):
+                    updated_global_pre.append(
+                        PipelineStageConfig(
+                            scope="global_pre",
+                            module_id="inswapper-arcface",
+                            position=len(updated_global_pre),
+                            params=rec_cls.get_default_params(),
+                        ),
+                    )
+                    global_changed = True
+
+        if global_changed:
+            for pos, stage in enumerate(updated_global_pre):
+                stage.position = pos
+            self.project_repo.replace_pipeline_stages(
+                "global_pre", None, updated_global_pre
+            )
+
+        has_person_stages = any(
+            s.scope == "person" and s.person_id == person_id
+            for s in self._snapshot.stages
+        )
+        if not has_person_stages:
+            default_person = build_default_person_pipeline(
+                self._executor.registry, person_id
+            )
+            if default_person:
+                self.project_repo.replace_pipeline_stages(
+                    "person", person_id, default_person
+                )
+
+        self.refresh_panels(selected_person_id=person_id)
+        self.status_message.emit(
+            f"Source identity enrolled for '{person.name}' ({Path(image_path).name})"
+        )
+        if self._last_raw_frame is not None and not self.playback.clock.is_playing:
+            self._on_direct_frame_requested(
+                self._last_raw_frame, self._last_frame_index
+            )
+
+    def _on_capture_frame_face_requested(self, person_id: str) -> None:
+        """Capture the primary face from the current frame as a target identity sample."""
+        if self._last_raw_frame is None or self._snapshot is None:
+            self.status_message.emit(
+                "No frame displayed yet — open a video or image first."
+            )
+            return
+        frame_copy = self._last_raw_frame.copy()
+        frame_idx = int(self._last_frame_index)
+        active_clip = resolve_clip_at_frame(self._snapshot.clips, frame_idx)
+        clip_id = active_clip.id if active_clip is not None else "__preview__"
+        self.status_message.emit("Capturing target face from current frame...")
+
+        def _worker() -> None:
+            try:
+                records = self._enrollment_service.capture_faces_from_frame(
+                    frame_copy, clip_id=clip_id, frame_index=frame_idx
+                )
+                if not records:
+                    self._worker_bridge.enrollment_error.emit(
+                        "No face detected in the current frame."
+                    )
+                    return
+                self._worker_bridge.frame_face_captured.emit(person_id, records[0])
+            except Exception as exc:
+                self._worker_bridge.enrollment_error.emit(str(exc))
+
+        threading.Thread(
+            target=_worker, name="VisoMasterCaptureFace", daemon=True
+        ).start()
+
+    def _on_frame_face_captured(
+        self, person_id: str, face_record: DetectedFaceRecord
+    ) -> None:
+        """Link a captured target face to ``person_id`` and switch to identity matching."""
+        if self.project_repo is None or self._snapshot is None:
+            return
+        linked_record = face_record.model_copy(update={"person_id": person_id})
+        self.project_repo.upsert_detected_face(linked_record)
+
+        person = next((p for p in self._snapshot.persons if p.id == person_id), None)
+        if person is not None:
+            updated_identity = dict(person.source_identity)
+            updated_identity["match_any_face"] = False
+            self.project_repo.upsert_person(
+                person.model_copy(update={"source_identity": updated_identity})
+            )
+            self.status_message.emit(
+                f"Locked '{person.name}' onto captured face from frame {face_record.frame_index}"
+            )
+
+        self.refresh_panels(
+            selected_person_id=person_id,
+            media=False,
+            persons=True,
+            pipeline=True,
+            timeline=False,
+        )
+        if self._last_raw_frame is not None and not self.playback.clock.is_playing:
+            self._on_direct_frame_requested(
+                self._last_raw_frame, self._last_frame_index
+            )
+
+    def _on_quick_scan_requested(self) -> None:
+        """Scan Editor timeline clips off-thread and cluster faces into suggested Persons."""
+        if self._scan_in_progress or self._snapshot is None:
+            return
+        if not self._snapshot.clips:
+            self.status_message.emit(
+                "Editor timeline is empty — add clips before running Quick Scan."
+            )
+            return
+
+        self._scan_in_progress = True
+        self._scan_cancel_event.clear()
+        self._persons_panel.set_scan_busy(True)
+        self.status_message.emit("Scanning timeline clips for faces...")
+
+        snap = self._snapshot
+
+        def _sample_generator() -> list[tuple[str, int]]:
+            sample_points: list[tuple[str, int]] = []
+            max_samples = 40
+            for clip in snap.clips:
+                asset = snap.assets_by_id.get(clip.asset_id)
+                if asset is None:
+                    continue
+                if asset.kind == "image":
+                    sample_points.append((clip.id, clip.timeline_start_frame))
+                else:
+                    fps = max(1.0, float(asset.frames_per_second or 30.0))
+                    step = max(1, int(round(fps)))
+                    for offset in range(0, max(1, clip.duration_frames), step):
+                        sample_points.append(
+                            (clip.id, clip.timeline_start_frame + offset)
+                        )
+            if len(sample_points) > max_samples:
+                stride = len(sample_points) / float(max_samples)
+                sample_points = [
+                    sample_points[int(i * stride)] for i in range(max_samples)
+                ]
+            return sample_points
+
+        def _worker() -> None:
+            try:
+                sample_points = _sample_generator()
+                total = len(sample_points)
+
+                def _iter_frames():
+                    for clip_id, frame_idx in sample_points:
+                        if self._scan_cancel_event.is_set():
+                            break
+                        frame_rgb = self.playback.compositor.render_frame(
+                            frame_index=frame_idx,
+                            clips=snap.clips,
+                            transitions=snap.transitions,
+                            assets_by_id=snap.assets_by_id,
+                            canvas_width=snap.settings.canvas_width,
+                            canvas_height=snap.settings.canvas_height,
+                        )
+                        if frame_rgb is not None:
+                            yield (clip_id, frame_idx, frame_rgb)
+
+                clusters = self._enrollment_service.scan_frames_and_cluster(
+                    _iter_frames(),
+                    total_samples=total,
+                    on_progress=self._worker_bridge.quick_scan_progress.emit,
+                    cancel_event=self._scan_cancel_event,
+                )
+                self._worker_bridge.quick_scan_finished.emit(clusters)
+            except Exception as exc:
+                self._worker_bridge.enrollment_error.emit(str(exc))
+
+        threading.Thread(
+            target=_worker, name="VisoMasterQuickScan", daemon=True
+        ).start()
+
+    def _on_quick_scan_progress(self, current: int, total: int) -> None:
+        self.status_message.emit(f"Quick Scan: analyzed {current}/{total} frames...")
+
+    def _on_quick_scan_finished(
+        self, clusters: list[list[DetectedFaceRecord]]
+    ) -> None:
+        self._scan_in_progress = False
+        self._persons_panel.set_scan_busy(False)
+        if self.project_repo is None or self._snapshot is None:
+            return
+        if not clusters:
+            self.status_message.emit("Quick Scan finished: no faces detected.")
+            return
+
+        existing_count = len(self._snapshot.persons)
+        created_count = 0
+        for idx, cluster_records in enumerate(clusters):
+            person = PersonRecord(
+                name=f"Person {existing_count + idx + 1}",
+                source_identity={"match_any_face": False},
+            )
+            self.project_repo.upsert_person(person)
+            for face_rec in cluster_records:
+                self.project_repo.upsert_detected_face(
+                    face_rec.model_copy(update={"person_id": person.id})
+                )
+            default_person_stages = build_default_person_pipeline(
+                self._executor.registry, person.id
+            )
+            if default_person_stages:
+                self.project_repo.replace_pipeline_stages(
+                    "person", person.id, default_person_stages
+                )
+            created_count += 1
+
+        self.refresh_panels()
+        self.status_message.emit(
+            f"Quick Scan created {created_count} Person group(s). Assign a Source Face to start swapping."
+        )
+
+    def _on_enrollment_error(self, error_message: str) -> None:
+        self._scan_in_progress = False
+        self._persons_panel.set_scan_busy(False)
+        self.status_message.emit(f"Face enrollment: {error_message}")
+
+    def _on_pipeline_ui_state_changed(
+        self, stages: Sequence[PipelineStageConfig]
+    ) -> None:
+        """Persist UI-only stage changes (e.g., collapse) without re-running inference."""
+        if self.project_repo is None or self._snapshot is None:
+            return
+        stages_copy = tuple(stage.model_copy(deep=True) for stage in stages)
+        self._snapshot = replace(self._snapshot, stages=stages_copy)
+        self._schedule_pipeline_save(stages_copy)
+
+    def _on_pipeline_changed(self, stages: Sequence[PipelineStageConfig]) -> None:
+        """Apply pipeline edits immediately in memory, debounce SQLite, and unload async."""
+        if self.project_repo is None or self._snapshot is None:
+            return
+        prev_active_ids = {s.module_id for s in self._snapshot.stages if s.enabled}
+        stages_copy = tuple(stage.model_copy(deep=True) for stage in stages)
+        new_active_ids = {s.module_id for s in stages_copy if s.enabled}
+
+        self._snapshot = replace(self._snapshot, stages=stages_copy)
+        self.playback.update_pipeline_stages(stages_copy)
+        self._schedule_pipeline_save(stages_copy)
+
+        if (prev_active_ids - new_active_ids) and not self._export_in_progress:
+            self._unload_unused_async(new_active_ids)
+
         if self._last_raw_frame is not None and not self.playback.clock.is_playing:
             self._on_direct_frame_requested(
                 self._last_raw_frame, self._last_frame_index
@@ -1126,6 +1594,7 @@ class ProjectController(QtCore.QObject):
             self._timeline_panel.store_thumbnail(asset_id, frame_index, jpeg_bytes)
 
     def _on_export_now(self, export_profile: ExportProfile) -> None:
+        self.flush_pending_pipeline_save()
         self._export_in_progress = True
         self._export_panel.set_export_running(True, "Starting export...")
         self._viewport.set_source_badge(
@@ -1175,6 +1644,7 @@ class ProjectController(QtCore.QObject):
 
     def _on_enqueue_job(self, job_name: str, export_profile: ExportProfile) -> None:
         if self.project_repo is not None:
+            self.flush_pending_pipeline_save()
             self.playback.job_runner.enqueue_project_job(
                 self.project_repo.db_path, job_name, export_profile
             )
@@ -1207,6 +1677,7 @@ class ProjectController(QtCore.QObject):
             stages=self._snapshot.stages,
             persons=self._snapshot.persons,
             keyframes=keyframes,
+            detected_faces=self._snapshot.detected_faces,
             frame_provider=frame_provider,
             request_token=render_gen,
         )
@@ -1226,6 +1697,7 @@ class ProjectController(QtCore.QObject):
             stages=self._snapshot.stages,
             persons=self._snapshot.persons,
             keyframes=keyframes,
+            detected_faces=self._snapshot.detected_faces,
             request_token=self.playback.render_generation,
         )
 

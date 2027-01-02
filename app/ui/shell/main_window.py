@@ -4,19 +4,33 @@ from __future__ import annotations
 
 import base64
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Literal
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app import APP_NAME, get_app_version
+from app.core.console import log_info
+from app.core.events import EventBus
 from app.core.models import AppSettings, ThemeRecord, ThemeTokens, UiLayoutState
 from app.core.paths import (
     get_settings_dir,
     get_workspaces_dir,
     resolve_default_output_dir,
 )
-from app.engine.backends import BackendRuntime
+from app.engine.backends import (
+    BackendRuntime,
+    clamp_gpu_id,
+    get_gpu_device_name,
+    grouped_launch,
+    query_gpu_memory_mb,
+    query_torch_vram_mb,
+)
+from app.engine.helpers.alignment_gpu import (
+    clear_gpu_alignment_caches,
+    get_gpu_alignment_cache_count,
+)
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import PipelineExecutor
 from app.storage.app_repo import AppRepository
@@ -37,19 +51,102 @@ from app.ui.widgets.persons_panel import PersonsPanel
 from app.ui.widgets.pipeline_panel import PipelinePanel
 from app.ui.widgets.settings_panel import SettingsPanel
 from app.ui.widgets.timeline_panel import TimelinePanel
+from app.ui.widgets.vram_widget import VramBreakdownSnapshot, VramMonitorWidget
 
-_PROVIDER_MENU_ITEMS: tuple[tuple[str, str], ...] = (
-    ("CUDA (Default)", "cuda"),
-    ("Auto (Fastest Available)", "auto"),
-    ("TensorRT-RTX", "trt_rtx"),
-    ("TensorRT", "tensorrt"),
-    ("CoreML (macOS)", "coreml"),
-    ("CPU Only", "cpu"),
-)
+
+class _EngineEventBridge(QtCore.QObject):
+    """Marshals Qt-free ``EventBus`` engine notifications onto the Qt main thread."""
+
+    status_requested = QtCore.Signal(str)
+    vram_changed = QtCore.Signal()
+
+    def __init__(
+        self, event_bus: EventBus, parent: QtCore.QObject | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._event_bus = event_bus
+        self._event_bus.subscribe("engine.rtx_prepare_started", self._on_rtx_started)
+        self._event_bus.subscribe("engine.rtx_prepare_finished", self._on_rtx_finished)
+        self._event_bus.subscribe("engine.trt_build_started", self._on_trt_started)
+        self._event_bus.subscribe("engine.trt_build_finished", self._on_trt_finished)
+        self._event_bus.subscribe("engine.asset_missing", self._on_asset_missing)
+        self._event_bus.subscribe("engine.model_loaded", self._on_vram_event)
+        self._event_bus.subscribe("engine.model_unloaded", self._on_vram_event)
+        self._event_bus.subscribe("engine.vram_cleared", self._on_vram_event)
+
+    def _on_rtx_started(self, payload: object) -> None:
+        name = (
+            payload.get("model_name", "model")
+            if isinstance(payload, dict)
+            else "model"
+        )
+        self.status_requested.emit(
+            f"Building TensorRT-RTX engine cache for {name} (first run)..."
+        )
+
+    def _on_rtx_finished(self, payload: object) -> None:
+        name = (
+            payload.get("model_name", "model")
+            if isinstance(payload, dict)
+            else "model"
+        )
+        self.status_requested.emit(f"TensorRT-RTX cache ready for {name}")
+        self.vram_changed.emit()
+
+    def _on_trt_started(self, payload: object) -> None:
+        name = (
+            payload.get("model_name", "model")
+            if isinstance(payload, dict)
+            else "model"
+        )
+        prec = payload.get("precision", "") if isinstance(payload, dict) else ""
+        self.status_requested.emit(
+            f"Building TensorRT engine for {name} ({prec}) in background..."
+        )
+
+    def _on_trt_finished(self, payload: object) -> None:
+        name = (
+            payload.get("model_name", "model")
+            if isinstance(payload, dict)
+            else "model"
+        )
+        ok = bool(payload.get("success", False)) if isinstance(payload, dict) else False
+        self.status_requested.emit(
+            f"TensorRT engine ready for {name}"
+            if ok
+            else f"TensorRT build failed for {name}; falling back to CUDA"
+        )
+        self.vram_changed.emit()
+
+    def _on_asset_missing(self, payload: object) -> None:
+        rel = (
+            payload.get("relative_path", "weight file")
+            if isinstance(payload, dict)
+            else "weight file"
+        )
+        self.status_requested.emit(f"Missing model asset: model_assets/{rel}")
+
+    def _on_vram_event(self, _payload: object) -> None:
+        self.vram_changed.emit()
+
+    def detach(self) -> None:
+        """Unsubscribe all handlers before window shutdown."""
+        self._event_bus.unsubscribe("engine.rtx_prepare_started", self._on_rtx_started)
+        self._event_bus.unsubscribe(
+            "engine.rtx_prepare_finished", self._on_rtx_finished
+        )
+        self._event_bus.unsubscribe("engine.trt_build_started", self._on_trt_started)
+        self._event_bus.unsubscribe("engine.trt_build_finished", self._on_trt_finished)
+        self._event_bus.unsubscribe("engine.asset_missing", self._on_asset_missing)
+        self._event_bus.unsubscribe("engine.model_loaded", self._on_vram_event)
+        self._event_bus.unsubscribe("engine.model_unloaded", self._on_vram_event)
+        self._event_bus.unsubscribe("engine.vram_cleared", self._on_vram_event)
 
 
 class MainWindow(QtWidgets.QMainWindow):
     """Primary desktop shell keeping window/dock layout decoupled from domain logic."""
+
+    _maintenance_finished = QtCore.Signal(str, bool, bool)
 
     def __init__(
         self,
@@ -60,8 +157,10 @@ class MainWindow(QtWidgets.QMainWindow):
         runtime: BackendRuntime,
         executor: PipelineExecutor,
         initial_project_path: Path,
+        event_bus: EventBus | None = None,
     ) -> None:
         super().__init__()
+        grouped_launch.ignore_recordings()
         self.resize(1440, 860)
 
         self._app_repo = app_repo
@@ -70,10 +169,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._registry = registry
         self._runtime = runtime
         self._executor = executor
+        self._engine_event_bridge: _EngineEventBridge | None = None
+        if event_bus is not None:
+            self._engine_event_bridge = _EngineEventBridge(event_bus, self)
+            self._engine_event_bridge.status_requested.connect(
+                self.statusBar().showMessage
+            )
         self._provider_actions: dict[str, QtGui.QAction] = {}
         self._db_inspector_dialog: DatabaseInspectorDialog | None = None
         self._skip_layout_save_on_close = False
         self._want_maximized = False
+        self._is_closing = False
+        self._maintenance_finished.connect(self._on_maintenance_finished)
 
         self._build_viewport_and_docks()
         self.playback = PlaybackController(
@@ -109,6 +216,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playback.export_finished.connect(self._sync_inspector_export_state)
 
         self._build_menus_and_toolbar()
+        if self._engine_event_bridge is not None:
+            self._engine_event_bridge.vram_changed.connect(
+                self.vram_monitor.refresh_vram
+            )
         self._default_ui_state = self.saveState()
         self.open_project(initial_project_path)
 
@@ -142,10 +253,20 @@ class MainWindow(QtWidgets.QMainWindow):
             parent=self,
         )
         self.persons_panel = PersonsPanel(theme_tokens=tokens, parent=self)
-        self.pipeline_panel = PipelinePanel(self._registry, self)
-        self.export_panel = ExportPanel(self, default_output_dir=initial_output_dir)
+        self.pipeline_panel = PipelinePanel(
+            self._registry, theme_tokens=tokens, parent=self
+        )
+        self.export_panel = ExportPanel(
+            self,
+            default_output_dir=initial_output_dir,
+            theme_tokens=tokens,
+        )
         self.settings_panel = SettingsPanel(
-            initial_settings=self._app_settings, parent=self
+            initial_settings=self._app_settings,
+            available_providers=self._runtime.list_selectable_providers(),
+            available_gpus=self._runtime.list_available_gpus(),
+            theme_tokens=tokens,
+            parent=self,
         )
         self.timeline_panel = TimelinePanel(
             theme_tokens=tokens,
@@ -306,7 +427,7 @@ class MainWindow(QtWidgets.QMainWindow):
         provider_menu = view_menu.addMenu("Execution Provider")
         provider_group = QtGui.QActionGroup(self)
         provider_group.setExclusive(True)
-        for label, key in _PROVIDER_MENU_ITEMS:
+        for label, key in self._runtime.list_selectable_providers():
             action = provider_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(self._app_settings.execution_provider == key)
@@ -350,6 +471,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
         toolbar = self.addToolBar("Main")
         self._main_toolbar = toolbar
+        self._vram_toolbar_action: QtGui.QAction | None = None
+        self.vram_monitor = VramMonitorWidget(
+            gpu_id=self._app_settings.gpu_id,
+            theme_tokens=self._theme_manager.active_theme.tokens,
+            snapshot_provider=self._build_vram_snapshot,
+            parent=self,
+        )
+        self.vram_monitor.clear_vram_requested.connect(self.clear_vram)
+        self.vram_monitor.unload_module_requested.connect(
+            self._on_unload_single_module
+        )
+        self.vram_monitor.close_decoders_requested.connect(
+            self._on_close_gpu_decoders
+        )
         if toolbar is not None:
             toolbar.setObjectName("toolbar_main")
             toolbar.setMovable(False)
@@ -357,8 +492,124 @@ class MainWindow(QtWidgets.QMainWindow):
             toolbar.addAction(self._split_action)
             toolbar.addAction(self._fullscreen_action)
             toolbar.addAction(self._fit_view_action)
+
+            spacer = QtWidgets.QWidget(toolbar)
+            spacer.setMinimumWidth(0)
+            spacer.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Ignored,
+            )
+            toolbar.addWidget(spacer)
+            self._vram_toolbar_action = toolbar.addWidget(self.vram_monitor)
+
             self.overlay_controller.set_top_toolbar(toolbar)
+            self.overlay_controller.set_top_trailing_widget(
+                self.vram_monitor, self._restore_vram_widget_to_toolbar
+            )
         self.statusBar().showMessage("Ready")
+
+    def _restore_vram_widget_to_toolbar(self, widget: QtWidgets.QWidget) -> None:
+        if self._main_toolbar is None:
+            return
+        if self._vram_toolbar_action is not None:
+            self._main_toolbar.removeAction(self._vram_toolbar_action)
+        widget.setParent(self._main_toolbar)
+        self._vram_toolbar_action = self._main_toolbar.addWidget(widget)
+        widget.show()
+
+    def _build_vram_snapshot(self) -> VramBreakdownSnapshot:
+        gpu_id = self._runtime.gpu_id
+        used_mb, total_mb = query_gpu_memory_mb(gpu_id)
+        torch_alloc_mb, torch_res_mb = query_torch_vram_mb(gpu_id)
+        return VramBreakdownSnapshot(
+            gpu_id=gpu_id,
+            gpu_name=get_gpu_device_name(gpu_id),
+            used_mb=used_mb,
+            total_mb=total_mb,
+            torch_allocated_mb=torch_alloc_mb,
+            torch_reserved_mb=torch_res_mb,
+            loaded_models=self._executor.describe_loaded_modules(),
+            gpu_decoders=self.playback.source_pool.describe_gpu_decoders(),
+            alignment_cache_count=get_gpu_alignment_cache_count(),
+        )
+
+    def _on_maintenance_finished(
+        self, status_msg: str, resume_playback: bool, reprocess_frame: bool
+    ) -> None:
+        if self._is_closing:
+            return
+        self.vram_monitor.refresh_popup()
+        if status_msg:
+            self.statusBar().showMessage(status_msg)
+        if resume_playback:
+            self.playback.set_playing(True)
+        elif reprocess_frame:
+            self.controller.reprocess_current_frame()
+
+    def clear_vram(self) -> None:
+        """Stop playback and release AI models, NVDEC decoders, and GPU caches off-thread."""
+        self.playback.stop_playback(wait=False)
+        self.playback.stop_webcam()
+        self.statusBar().showMessage("Clearing GPU VRAM...")
+        gpu_id = self._runtime.gpu_id
+
+        def _worker() -> None:
+            before_mb, total_mb = query_gpu_memory_mb(gpu_id)
+            self._executor.unload_all()
+            closed_decoders = self.playback.source_pool.release_gpu_decoders()
+            clear_gpu_alignment_caches()
+            self._runtime.clear_gpu_cache()
+            after_mb, _ = query_gpu_memory_mb(gpu_id)
+            freed_mb = max(0, before_mb - after_mb)
+            log_info(
+                "VRAM",
+                f"Manual VRAM clear complete: {before_mb} -> {after_mb} / {total_mb} MiB "
+                f"(freed {freed_mb} MiB, closed {closed_decoders} NVDEC decoder(s))",
+            )
+            msg = f"VRAM cleared ({before_mb} -> {after_mb} MiB, freed {freed_mb} MiB)"
+            try:
+                self._maintenance_finished.emit(msg, False, False)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=_worker, name="VisoMasterClearVram", daemon=True
+        ).start()
+
+    def _on_unload_single_module(self, module_id: str) -> None:
+        if self.playback.clock.is_playing:
+            self.playback.stop_playback(wait=False)
+        self.statusBar().showMessage(f"Unloading '{module_id}' from VRAM...")
+
+        def _worker() -> None:
+            unloaded = self._executor.unload_module(module_id)
+            msg = f"Unloaded model '{module_id}' from VRAM" if unloaded else ""
+            try:
+                self._maintenance_finished.emit(msg, False, False)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=_worker, name="VisoMasterUnloadModel", daemon=True
+        ).start()
+
+    def _on_close_gpu_decoders(self) -> None:
+        if self.playback.clock.is_playing:
+            self.playback.stop_playback(wait=False)
+        self.statusBar().showMessage("Closing NVDEC GPU decoders...")
+
+        def _worker() -> None:
+            closed = self.playback.source_pool.release_gpu_decoders()
+            self._runtime.clear_gpu_cache()
+            msg = f"Closed {closed} NVDEC GPU video decoder(s)"
+            try:
+                self._maintenance_finished.emit(msg, False, False)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=_worker, name="VisoMasterCloseDecoders", daemon=True
+        ).start()
 
     def _on_viewport_auto_fit_changed(self, enabled: bool) -> None:
         self._fit_view_action.blockSignals(True)
@@ -388,10 +639,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def apply_app_settings(self, updated_settings: AppSettings) -> None:
         """Persist and propagate global ``AppSettings`` live across all subsystems."""
+        safe_gpu_id = clamp_gpu_id(updated_settings.gpu_id)
+        if safe_gpu_id != updated_settings.gpu_id:
+            updated_settings = updated_settings.model_copy(
+                update={"gpu_id": safe_gpu_id}
+            )
+
+        provider_or_gpu_changed = (
+            updated_settings.execution_provider != self._app_settings.execution_provider
+            or updated_settings.gpu_id != self._app_settings.gpu_id
+            or updated_settings.ort_intra_op_threads
+            != self._app_settings.ort_intra_op_threads
+            or updated_settings.ort_inter_op_threads
+            != self._app_settings.ort_inter_op_threads
+        )
+        was_playing = self.playback.clock.is_playing
+        if provider_or_gpu_changed and was_playing:
+            self.playback.stop_playback()
+
         self._app_settings = updated_settings
         self._app_repo.save_app_settings(updated_settings)
         self._runtime.apply_settings(updated_settings)
-        self._executor.unload_all()
         self.playback.apply_app_settings(updated_settings)
         self.media_panel.configure_preferences(
             default_image_duration_sec=updated_settings.default_image_duration_sec,
@@ -407,15 +675,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.export_panel.set_default_output_dir(resolved_output_dir)
         self.viewport.set_default_output_dir(resolved_output_dir)
         self.settings_panel.set_settings(updated_settings)
+        self.vram_monitor.set_gpu_id(updated_settings.gpu_id)
         provider_action = self._provider_actions.get(
             updated_settings.execution_provider
         )
         if provider_action is not None:
             provider_action.setChecked(True)
-        self.statusBar().showMessage(
+        applied_msg = (
             f"Settings applied (Provider: {updated_settings.execution_provider}, "
-            f"Decoder: {updated_settings.video_decoder_backend})"
+            f"GPU: {updated_settings.gpu_id}, Decoder: {updated_settings.video_decoder_backend})"
         )
+        self.statusBar().showMessage(applied_msg)
+        if provider_or_gpu_changed:
+
+            def _reload_worker() -> None:
+                self._executor.unload_all()
+                try:
+                    self._maintenance_finished.emit(
+                        applied_msg, was_playing, not was_playing
+                    )
+                except RuntimeError:
+                    pass
+
+            threading.Thread(
+                target=_reload_worker, name="VisoMasterProviderSwitch", daemon=True
+            ).start()
 
     def _on_provider_menu_selected(self, provider_key: str) -> None:
         updated = self._app_settings.model_copy(
@@ -585,9 +869,13 @@ class MainWindow(QtWidgets.QMainWindow):
         """Propagate active or live-previewed theme tokens to custom-painted UI."""
         self.media_panel.apply_theme_tokens(tokens)
         self.persons_panel.apply_theme_tokens(tokens)
+        self.pipeline_panel.apply_theme_tokens(tokens)
+        self.settings_panel.apply_theme_tokens(tokens)
+        self.export_panel.apply_theme_tokens(tokens)
         self.timeline_panel.apply_theme_tokens(tokens)
         self._dock_reducer.apply_theme_tokens(tokens)
         self.overlay_controller.apply_theme_tokens(tokens)
+        self.vram_monitor.apply_theme_tokens(tokens)
 
     def _on_theme_changed(self, theme_record: ThemeRecord) -> None:
         self._apply_live_theme_tokens(theme_record.tokens)
@@ -656,6 +944,7 @@ class MainWindow(QtWidgets.QMainWindow):
         repo = self.controller.project_repo
         if repo is None:
             return
+        self.controller.flush_pending_pipeline_save()
         self._save_ui_layout()
         suggested = str(get_workspaces_dir() / f"{repo.db_path.stem}_copy.viso")
         selected, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -714,6 +1003,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _open_database_inspector(
         self, mode: Literal["workspace", "settings"] = "workspace"
     ) -> DatabaseInspectorDialog:
+        self.controller.flush_pending_pipeline_save()
         if self._db_inspector_dialog is None:
             active_ws = (
                 self.controller.project_repo.db_path
@@ -846,6 +1136,10 @@ class MainWindow(QtWidgets.QMainWindow):
         ThemeEditorDialog(self._theme_manager, self).exec()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._is_closing = True
+        self.vram_monitor.stop_polling()
+        if self._engine_event_bridge is not None:
+            self._engine_event_bridge.detach()
         if self._db_inspector_dialog is not None:
             self._db_inspector_dialog.close()
         if self.overlay_controller.is_active:

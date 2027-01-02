@@ -270,6 +270,56 @@ class ProjectRepository(TimelineStorageMixin):
                     ),
                 )
 
+    def sync_pipeline_stages(self, stages: Sequence[PipelineStageConfig]) -> None:
+        """Sync all pipeline stages in one atomic transaction without wiping keyframes."""
+        grouped: dict[tuple[str, str | None], list[PipelineStageConfig]] = {}
+        for stage in stages:
+            grouped.setdefault((stage.scope, stage.person_id), []).append(stage)
+
+        ordered_rows: list[tuple[PipelineStageConfig, int]] = []
+        for slice_stages in grouped.values():
+            slice_sorted = sorted(slice_stages, key=lambda item: item.position)
+            for idx, stage in enumerate(slice_sorted):
+                ordered_rows.append((stage, idx))
+
+        kept_ids = [stage.id for stage, _idx in ordered_rows]
+        with self._db.transaction() as connection:
+            if not kept_ids:
+                connection.execute("DELETE FROM pipeline_stages")
+            else:
+                placeholders = ",".join("?" for _ in kept_ids)
+                connection.execute(
+                    f"DELETE FROM pipeline_stages WHERE id NOT IN ({placeholders})",
+                    kept_ids,
+                )
+
+            for stage, position in ordered_rows:
+                connection.execute(
+                    """
+                    INSERT INTO pipeline_stages
+                        (id, scope, person_id, module_id, position, enabled, collapsed, params_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        scope = excluded.scope,
+                        person_id = excluded.person_id,
+                        module_id = excluded.module_id,
+                        position = excluded.position,
+                        enabled = excluded.enabled,
+                        collapsed = excluded.collapsed,
+                        params_json = excluded.params_json
+                    """,
+                    (
+                        stage.id,
+                        stage.scope,
+                        stage.person_id,
+                        stage.module_id,
+                        position,
+                        int(stage.enabled),
+                        int(stage.collapsed),
+                        json.dumps(stage.params),
+                    ),
+                )
+
     def list_keyframes(self, stage_id: str | None = None) -> list[KeyframeRecord]:
         """Return parameter keyframes sorted by frame index."""
         with self._db.read_connection() as connection:

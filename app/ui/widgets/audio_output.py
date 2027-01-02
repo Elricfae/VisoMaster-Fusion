@@ -120,15 +120,16 @@ class TimelineAudioPlayer(QtCore.QObject):
         ):
             return
 
-        self.stop()
-        self._clock.reset()
+        self.stop(wait=False)
+        clock = PictureClock()
+        self._clock = clock
         self._active_clip_id = clip_id
         self._active_path = resolved_str
         stop_evt = threading.Event()
         self._stop_event = stop_evt
         self._thread = threading.Thread(
             target=self._play_loop,
-            args=(resolved_str, max(0.0, float(position_sec)), stop_evt),
+            args=(resolved_str, max(0.0, float(position_sec)), clock, stop_evt),
             name="VisoMasterLiveSound",
             daemon=True,
         )
@@ -160,19 +161,23 @@ class TimelineAudioPlayer(QtCore.QObject):
             self.start_for_clip(clip_id, file_path, media_position_sec)
         self._clock.shown(media_position_sec, time.perf_counter())
 
-    def stop(self) -> None:
-        """Stop live audio playback and join its background thread cleanly."""
+    def stop(self, *, wait: bool = False) -> None:
+        """Stop live audio playback (non-blocking by default; set ``wait=True`` on shutdown)."""
         self._stop_event.set()
         thread = self._thread
         self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
         self._active_clip_id = None
         self._active_path = None
-        self._clock.reset()
+        self._clock = PictureClock()
+        if wait and thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
 
     def _play_loop(
-        self, file_path: str, initial_position_sec: float, stop_evt: threading.Event
+        self,
+        file_path: str,
+        initial_position_sec: float,
+        clock: PictureClock,
+        stop_evt: threading.Event,
     ) -> None:
         """Dedicated off-UI audio loop syncing WSOLA blocks to ``PictureClock``."""
         from PySide6.QtMultimedia import QtAudio
@@ -220,7 +225,7 @@ class TimelineAudioPlayer(QtCore.QObject):
                     / float(frame_bytes)
                     / float(AUDIO_RATE)
                 )
-                target = self._clock.at(now + queued_sec + _DEVICE_SEC, now)
+                target = clock.at(now + queued_sec + _DEVICE_SEC, now)
                 if target is not None:
                     clamped_pos = max(0.0, target[0])
                     target = (clamped_pos, target[1])

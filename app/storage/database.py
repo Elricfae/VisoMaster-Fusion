@@ -7,6 +7,7 @@ threads, ensuring UI actions and background workers never collide on a single ha
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,6 +60,8 @@ class SQLiteDatabase:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
+        self._wal_lock = threading.Lock()
+        self._wal_configured = False
 
     def connect(self) -> sqlite3.Connection:
         """Open a configured SQLite connection with WAL mode and foreign keys enabled."""
@@ -66,10 +69,15 @@ class SQLiteDatabase:
         connection = sqlite3.connect(str(self.db_path), timeout=15.0)
         connection.row_factory = sqlite3.Row
 
-        # Enforce referential integrity and concurrent-reader WAL behavior on every handle.
+        # Enforce connection-scoped pragmas; journal_mode=WAL is persistent per DB file
+        # and only needs to be negotiated once per SQLiteDatabase instance.
         connection.execute("PRAGMA foreign_keys = ON;")
-        connection.execute("PRAGMA journal_mode = WAL;")
         connection.execute("PRAGMA synchronous = NORMAL;")
+        if not self._wal_configured:
+            with self._wal_lock:
+                if not self._wal_configured:
+                    connection.execute("PRAGMA journal_mode = WAL;")
+                    self._wal_configured = True
         return connection
 
     @contextmanager

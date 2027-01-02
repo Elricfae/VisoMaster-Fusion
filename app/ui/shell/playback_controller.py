@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +13,7 @@ from PySide6 import QtCore
 
 from app.core.models import (
     AppSettings,
+    DetectedFaceRecord,
     ExportProfile,
     KeyframeRecord,
     MediaAsset,
@@ -58,6 +59,7 @@ class ProjectSnapshot:
     stages: tuple[PipelineStageConfig, ...]
     persons: tuple[PersonRecord, ...]
     keyframes: tuple[KeyframeRecord, ...]
+    detected_faces: tuple[DetectedFaceRecord, ...] = ()
 
 
 class _MediaSignalBridge(QtCore.QObject):
@@ -154,6 +156,7 @@ class PlaybackController(QtCore.QObject):
             registry=registry,
             runtime=runtime,
             on_job_updated=self._bridge.jobs_updated.emit,
+            executor=self._executor,
         )
 
         self._preroll_timer = QtCore.QTimer(self)
@@ -290,6 +293,21 @@ class PlaybackController(QtCore.QObject):
         if not self.clock.is_playing:
             self.fps_metrics_updated.emit("preview", eff_fps, None)
 
+    def update_pipeline_stages(self, stages: Sequence[PipelineStageConfig]) -> None:
+        """Update cached pipeline stages in memory and flush stale playback frames live."""
+        stages_tuple = tuple(stages)
+        with self._snapshot_lock:
+            if self._editor_snapshot is not None:
+                self._editor_snapshot = replace(
+                    self._editor_snapshot, stages=stages_tuple
+                )
+            if self._preview_snapshot is not None:
+                self._preview_snapshot = replace(
+                    self._preview_snapshot, stages=stages_tuple
+                )
+        if self.clock.is_playing and self._playback_buffer is not None:
+            self._playback_buffer.invalidate_from(self.clock.current_frame)
+
     def reset_target_playhead(
         self, target: TimelineTarget, frame_index: int = 0
     ) -> None:
@@ -361,6 +379,7 @@ class PlaybackController(QtCore.QObject):
             stages=snap.stages,
             persons=snap.persons,
             keyframes=snap.keyframes,
+            detected_faces=snap.detected_faces,
         )
 
     def _run_playback_pipeline(
@@ -370,6 +389,7 @@ class PlaybackController(QtCore.QObject):
         stages: Sequence[PipelineStageConfig],
         persons: Sequence[PersonRecord],
         keyframes: Sequence[KeyframeRecord],
+        detected_faces: Sequence[DetectedFaceRecord] = (),
     ) -> tuple[np.ndarray, int]:
         """Run active pipeline stages (or zero-copy bypass when no stages are enabled)."""
         if not any(stage.enabled for stage in stages):
@@ -380,6 +400,7 @@ class PlaybackController(QtCore.QObject):
             stages=stages,
             persons=persons,
             keyframes=keyframes,
+            detected_faces=detected_faces,
         )
         return result_ctx.frame_rgb, len(result_ctx.faces)
 
@@ -419,7 +440,7 @@ class PlaybackController(QtCore.QObject):
         self._preroll_timer.stop()
         self._metronome_timer.stop()
         if self._playback_buffer is not None:
-            self._playback_buffer.stop()
+            self._playback_buffer.stop(wait=False)
             self._playback_buffer = None
 
         with self._snapshot_lock:
@@ -432,7 +453,8 @@ class PlaybackController(QtCore.QObject):
         total_frames = max(1, total_timeline_frames(snap.clips))
         clamped_start = max(0, min(total_frames - 1, int(start_frame)))
         remaining = max(1, total_frames - clamped_start)
-        self._preroll_target_frames = min(4, remaining)
+        has_pipeline = any(stage.enabled for stage in snap.stages)
+        self._preroll_target_frames = min(2 if has_pipeline else 4, remaining)
         self._preroll_started_at = time.perf_counter()
         self._frame_was_late = False
         self._fps_window_start = time.perf_counter()
@@ -490,15 +512,15 @@ class PlaybackController(QtCore.QObject):
         else:
             self.stop_playback()
 
-    def stop_playback(self) -> None:
+    def stop_playback(self, *, wait: bool = False) -> None:
         self._preroll_timer.stop()
         self._metronome_timer.stop()
         if self._playback_buffer is not None:
-            self._playback_buffer.stop()
+            self._playback_buffer.stop(wait=wait)
             self._playback_buffer = None
         self.clock.pause()
         self._playheads[self._active_target] = self.clock.current_frame
-        self.audio_player.stop()
+        self.audio_player.stop(wait=wait)
         self._display_fps_ema = 0.0
         with self._snapshot_lock:
             snap = self._active_snapshot_locked()
@@ -509,15 +531,39 @@ class PlaybackController(QtCore.QObject):
     def seek_to_frame(
         self, frame_index: int, target: TimelineTarget | None = None
     ) -> None:
-        """Update playhead immediately and dispatch decode (or restart playback buffer)."""
+        """Update playhead immediately and dispatch decode (or reset live playback buffer)."""
         if target is not None and target != self._active_target:
             self.set_active_target(target, request_frame=False)
         clamped = self.clock.seek(frame_index)
         self._playheads[self._active_target] = clamped
         self.playhead_updated.emit(self._active_target, clamped)
         if self.clock.is_playing:
-            self.audio_player.stop()
-            self._start_buffer_from(clamped)
+            self.audio_player.stop(wait=False)
+            if self._playback_buffer is not None:
+                self._preroll_timer.stop()
+                self._metronome_timer.stop()
+                self._buffer_generation = self.bump_render_generation()
+                with self._snapshot_lock:
+                    snap = self._active_snapshot_locked()
+                total_frames = (
+                    max(1, total_timeline_frames(snap.clips))
+                    if snap is not None and snap.clips
+                    else 1
+                )
+                remaining = max(1, total_frames - clamped)
+                has_pipeline = snap is not None and any(
+                    stage.enabled for stage in snap.stages
+                )
+                self._preroll_target_frames = min(2 if has_pipeline else 4, remaining)
+                self._preroll_started_at = time.perf_counter()
+                self._frame_was_late = False
+                self._fps_window_start = self._preroll_started_at
+                self._fps_window_frames = 0
+                self._display_fps_ema = 0.0
+                self._playback_buffer.invalidate_from(clamped)
+                self._preroll_timer.start()
+            else:
+                self._start_buffer_from(clamped)
         else:
             with self._snapshot_lock:
                 snap = self._active_snapshot_locked()
@@ -715,7 +761,7 @@ class PlaybackController(QtCore.QObject):
         if self._export_thread is not None and self._export_thread.is_alive():
             return
 
-        self.stop_playback()
+        self.stop_playback(wait=True)
         self.stop_webcam()
         self.bump_render_generation()
 
@@ -728,13 +774,15 @@ class PlaybackController(QtCore.QObject):
         )
 
         def _worker() -> None:
+            from app.engine.backends import grouped_launch
+
+            grouped_launch.ignore_recordings()
             exporter = VideoExporter()
-            executor = PipelineExecutor(self._registry, self._runtime)
             try:
                 repo = ProjectRepository(project_path)
                 out_path = exporter.export_project(
                     project_repo=repo,
-                    executor=executor,
+                    executor=self._executor,
                     export_profile=export_profile,
                     on_progress=self._bridge.export_progress.emit,
                     on_frame_rendered=preview_cb,
@@ -743,8 +791,6 @@ class PlaybackController(QtCore.QObject):
                 self._bridge.export_finished.emit(True, f"Exported to {out_path.name}")
             except Exception as exc:
                 self._bridge.export_finished.emit(False, str(exc))
-            finally:
-                executor.unload_all()
 
         self._export_thread = threading.Thread(
             target=_worker, name="VisoMasterDirectExport", daemon=True
@@ -755,7 +801,7 @@ class PlaybackController(QtCore.QObject):
         self._export_cancel_event.set()
 
     def shutdown(self) -> None:
-        self.stop_playback()
+        self.stop_playback(wait=True)
         self.stop_webcam()
         self.cancel_direct_export()
         self.job_runner.cancel_current()

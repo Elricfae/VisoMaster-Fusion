@@ -241,8 +241,8 @@ class AppSettings(DomainModel):
     """Global application performance, provider, decoding, and UI settings."""
 
     execution_provider: Literal[
-        "cuda", "auto", "trt_rtx", "tensorrt", "coreml", "cpu"
-    ] = "cuda"
+        "auto", "trt_rtx", "tensorrt", "cuda", "coreml", "cpu"
+    ] = "auto"
     gpu_id: int = 0
     ort_intra_op_threads: int = 0
     ort_inter_op_threads: int = 0

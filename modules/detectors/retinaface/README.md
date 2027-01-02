@@ -1,8 +1,14 @@
-# RetinaFace (`retinaface`)
+# RetinaFace (`det_10g`) Detector Module
 
-Face and 5-point landmark detector backed by `model_assets/det_10g.onnx`.
+Self-contained drop-in face and 5-point landmark detector for VisoMaster Overhaul.
 
-- **Scope**: `global`
+## Files
+- `models.py`: Declares `det_10g.onnx` metadata (URL, SHA-256, TRT/TRT-RTX hints).
+- `settings.py`: Declares `MODULE_SPEC` and typed `MODULE_PARAMS`.
+- `helpers.py`: Letterbox preprocessing, stride anchor decoding, NMS, and close-up portrait padding.
+- `module.py`: `RetinaFaceModule` (`BaseModule` implementation).
+
+## Capabilities
+- **Scope**: `global` (`global_pre`)
 - **Requires**: `frame`
 - **Provides**: `faces`, `landmarks_5`
-- **Backends**: TensorRT-RTX, TensorRT, ONNX CUDA, ONNX CoreML, ONNX CPU.

@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from app.core.models import ExportProfile, JobRecord
+from app.core.models import ExportProfile, JobRecord, ThemeTokens
 from app.core.paths import get_recordings_dir
-from app.ui.widgets.responsive_layout import FlowLayout
+from app.ui.widgets.responsive_layout import FlowLayout, fit_spinbox_to_text
+from app.ui.widgets.setting_controls import (
+    ResetDefaultButton,
+    configure_compact_spinbox,
+    wrap_with_reset_button,
+)
+
+_DEFAULT_CONTAINER = "mp4"
+_DEFAULT_CODEC = "h264"
+_DEFAULT_CRF = 18
+_DEFAULT_FPS_KEY = "cfr:auto"
+_DEFAULT_RESAMPLING = "nearest"
+_DEFAULT_INCLUDE_AUDIO = True
+_DEFAULT_PREVIEW_EXPORT = True
 
 
 class ExportPanel(QtWidgets.QWidget):
@@ -28,14 +41,19 @@ class ExportPanel(QtWidgets.QWidget):
         parent: QtWidgets.QWidget | None = None,
         *,
         default_output_dir: Path | None = None,
+        theme_tokens: ThemeTokens | None = None,
     ) -> None:
         super().__init__(parent)
         self._export_running = False
+        self._tokens = theme_tokens or ThemeTokens()
         self._default_output_dir = (
             Path(default_output_dir)
             if default_output_dir is not None
             else get_recordings_dir()
         )
+        self._reset_buttons: list[ResetDefaultButton] = []
+        self._sync_reset_callbacks: list[Callable[[], None]] = []
+        self._output_reset_btn: ResetDefaultButton | None = None
         self._build_ui()
 
     @property
@@ -43,12 +61,23 @@ class ExportPanel(QtWidgets.QWidget):
         """Return the active default output directory for recordings."""
         return self._default_output_dir
 
+    def apply_theme_tokens(self, tokens: ThemeTokens) -> None:
+        """Re-tint reset icons and refit compact spinboxes on theme changes."""
+        self._tokens = tokens
+        for reset_btn in self._reset_buttons:
+            reset_btn.apply_theme_tokens(tokens)
+        fit_spinbox_to_text(self._crf_spin, "51", min_sample="000")
+
+    def _default_output_file_path(self) -> str:
+        ext = self._container_combo.currentText() or _DEFAULT_CONTAINER
+        return str(self._default_output_dir / f"visomaster_export.{ext}")
+
     def set_default_output_dir(self, output_dir: Path) -> None:
         """Update the default output folder, re-pointing untouched default paths live."""
         new_dir = Path(output_dir)
         old_dir = self._default_output_dir
         current_text = self._output_path_edit.text().strip()
-        ext = self._container_combo.currentText() or "mp4"
+        ext = self._container_combo.currentText() or _DEFAULT_CONTAINER
 
         if not current_text:
             self._output_path_edit.setText(str(new_dir / f"visomaster_export.{ext}"))
@@ -62,6 +91,58 @@ class ExportPanel(QtWidgets.QWidget):
                 self._output_path_edit.setText(str(new_dir / current_path.name))
 
         self._default_output_dir = new_dir
+        self._sync_all_reset_buttons()
+
+    def _add_resettable_row(
+        self,
+        form: QtWidgets.QFormLayout,
+        label: str,
+        control: QtWidgets.QWidget,
+        *,
+        default_label: str,
+        is_modified_fn: Callable[[], bool],
+        reset_fn: Callable[[], None],
+        stretch_control: bool = True,
+        extra_widgets: Sequence[QtWidgets.QWidget] = (),
+    ) -> tuple[ResetDefaultButton, Callable[[], None]]:
+        reset_btn = ResetDefaultButton(default_label, self._tokens, self)
+
+        def sync_state(*_ignored: object) -> None:
+            reset_btn.set_modified(is_modified_fn())
+
+        def on_reset(_checked: bool = False) -> None:
+            reset_fn()
+            self._sync_all_reset_buttons()
+
+        reset_btn.clicked.connect(on_reset)
+        self._reset_buttons.append(reset_btn)
+        self._sync_reset_callbacks.append(sync_state)
+
+        row_widget = wrap_with_reset_button(
+            control,
+            reset_btn,
+            stretch_control=stretch_control,
+            extra_widgets=extra_widgets,
+            parent=self,
+        )
+        form.addRow(label, row_widget)
+        return reset_btn, sync_state
+
+    def _sync_all_reset_buttons(self) -> None:
+        if self._output_reset_btn is not None:
+            ext = self._container_combo.currentText() or _DEFAULT_CONTAINER
+            self._output_reset_btn.set_default_label(f"visomaster_export.{ext}")
+        for sync_fn in self._sync_reset_callbacks:
+            sync_fn()
+
+    @staticmethod
+    def _select_combo_data(combo: QtWidgets.QComboBox, target_value: object) -> None:
+        for idx in range(combo.count()):
+            if combo.itemData(idx) == target_value:
+                combo.setCurrentIndex(idx)
+                return
+        if combo.count() > 0:
+            combo.setCurrentIndex(0)
 
     def _build_ui(self) -> None:
         """Build scrollable encoding profile form, progress bar, and SQLite Jobs list."""
@@ -82,9 +163,9 @@ class ExportPanel(QtWidgets.QWidget):
         form.setFieldGrowthPolicy(
             QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
         )
-        path_row = QtWidgets.QHBoxLayout()
+
         self._output_path_edit = QtWidgets.QLineEdit(
-            str(self._default_output_dir / "visomaster_export.mp4")
+            str(self._default_output_dir / f"visomaster_export.{_DEFAULT_CONTAINER}")
         )
         browse_btn = QtWidgets.QPushButton("...")
         browse_btn.setFixedWidth(28)
@@ -93,10 +174,6 @@ class ExportPanel(QtWidgets.QWidget):
         open_folder_btn = QtWidgets.QPushButton("Open")
         open_folder_btn.setToolTip("Open output folder in file explorer")
         open_folder_btn.clicked.connect(self._on_open_output_folder)
-        path_row.addWidget(self._output_path_edit, stretch=1)
-        path_row.addWidget(browse_btn)
-        path_row.addWidget(open_folder_btn)
-        form.addRow("Output:", path_row)
 
         self._container_combo = QtWidgets.QComboBox()
         self._container_combo.setSizeAdjustPolicy(
@@ -104,8 +181,33 @@ class ExportPanel(QtWidgets.QWidget):
         )
         self._container_combo.setMinimumContentsLength(6)
         self._container_combo.addItems(["mp4", "mkv", "mov"])
+
+        self._output_reset_btn, sync_output = self._add_resettable_row(
+            form,
+            "Output:",
+            self._output_path_edit,
+            default_label=f"visomaster_export.{_DEFAULT_CONTAINER}",
+            is_modified_fn=lambda: self._output_path_edit.text().strip()
+            != self._default_output_file_path(),
+            reset_fn=lambda: self._output_path_edit.setText(
+                self._default_output_file_path()
+            ),
+            stretch_control=True,
+            extra_widgets=(browse_btn, open_folder_btn),
+        )
+        self._output_path_edit.textChanged.connect(sync_output)
+
         self._container_combo.currentTextChanged.connect(self._sync_output_extension)
-        form.addRow("Container:", self._container_combo)
+        _btn, sync_container = self._add_resettable_row(
+            form,
+            "Container:",
+            self._container_combo,
+            default_label=_DEFAULT_CONTAINER,
+            is_modified_fn=lambda: self._container_combo.currentText()
+            != _DEFAULT_CONTAINER,
+            reset_fn=lambda: self._container_combo.setCurrentText(_DEFAULT_CONTAINER),
+        )
+        self._container_combo.currentTextChanged.connect(sync_container)
 
         self._codec_combo = QtWidgets.QComboBox()
         self._codec_combo.setSizeAdjustPolicy(
@@ -116,15 +218,33 @@ class ExportPanel(QtWidgets.QWidget):
         self._codec_combo.addItem("H.265 / HEVC", "h265")
         self._codec_combo.addItem("Apple ProRes 422 HQ", "prores")
         self._codec_combo.addItem("Lossless FFV1", "ffv1_lossless")
-        form.addRow("Codec:", self._codec_combo)
+        _btn, sync_codec = self._add_resettable_row(
+            form,
+            "Codec:",
+            self._codec_combo,
+            default_label="H.264",
+            is_modified_fn=lambda: self._codec_combo.currentData() != _DEFAULT_CODEC,
+            reset_fn=lambda: self._select_combo_data(self._codec_combo, _DEFAULT_CODEC),
+        )
+        self._codec_combo.currentIndexChanged.connect(sync_codec)
 
         self._crf_spin = QtWidgets.QSpinBox()
         self._crf_spin.setRange(0, 51)
-        self._crf_spin.setValue(18)
+        self._crf_spin.setValue(_DEFAULT_CRF)
         self._crf_spin.setToolTip(
             "Lower values = higher quality (18 is visually lossless)"
         )
-        form.addRow("Quality (CRF/CQ):", self._crf_spin)
+        configure_compact_spinbox(self._crf_spin, "51", min_sample="000")
+        _btn, sync_crf = self._add_resettable_row(
+            form,
+            "Quality (CRF/CQ):",
+            self._crf_spin,
+            default_label=str(_DEFAULT_CRF),
+            is_modified_fn=lambda: self._crf_spin.value() != _DEFAULT_CRF,
+            reset_fn=lambda: self._crf_spin.setValue(_DEFAULT_CRF),
+            stretch_control=False,
+        )
+        self._crf_spin.valueChanged.connect(sync_crf)
 
         self._fps_combo = QtWidgets.QComboBox()
         self._fps_combo.setSizeAdjustPolicy(
@@ -139,7 +259,15 @@ class ExportPanel(QtWidgets.QWidget):
         self._fps_combo.addItem("25 fps (CFR)", "cfr:25")
         self._fps_combo.addItem("24 fps (CFR)", "cfr:24")
         self._fps_combo.currentIndexChanged.connect(self._sync_fps_mode_ui)
-        form.addRow("Output FPS:", self._fps_combo)
+        _btn, sync_fps = self._add_resettable_row(
+            form,
+            "Output FPS:",
+            self._fps_combo,
+            default_label="Auto CFR",
+            is_modified_fn=lambda: self._fps_combo.currentData() != _DEFAULT_FPS_KEY,
+            reset_fn=lambda: self._select_combo_data(self._fps_combo, _DEFAULT_FPS_KEY),
+        )
+        self._fps_combo.currentIndexChanged.connect(sync_fps)
 
         self._resampling_combo = QtWidgets.QComboBox()
         self._resampling_combo.setSizeAdjustPolicy(
@@ -148,7 +276,18 @@ class ExportPanel(QtWidgets.QWidget):
         self._resampling_combo.setMinimumContentsLength(8)
         self._resampling_combo.addItem("Nearest Frame (Crisp / Fast)", "nearest")
         self._resampling_combo.addItem("Frame Blend (Smooth)", "frame_blend")
-        form.addRow("FPS Resampling:", self._resampling_combo)
+        _btn, sync_resampling = self._add_resettable_row(
+            form,
+            "FPS Resampling:",
+            self._resampling_combo,
+            default_label="Nearest Frame",
+            is_modified_fn=lambda: self._resampling_combo.currentData()
+            != _DEFAULT_RESAMPLING,
+            reset_fn=lambda: self._select_combo_data(
+                self._resampling_combo, _DEFAULT_RESAMPLING
+            ),
+        )
+        self._resampling_combo.currentIndexChanged.connect(sync_resampling)
 
         self._vfr_warning_label = QtWidgets.QLabel(
             "⚠ Variable FPS keeps native clip rates with zero resampling, but may "
@@ -160,19 +299,42 @@ class ExportPanel(QtWidgets.QWidget):
         form.addRow("", self._vfr_warning_label)
 
         self._audio_checkbox = QtWidgets.QCheckBox("Include Audio")
-        self._audio_checkbox.setChecked(True)
-        form.addRow("", self._audio_checkbox)
+        self._audio_checkbox.setChecked(_DEFAULT_INCLUDE_AUDIO)
+        _btn, sync_audio = self._add_resettable_row(
+            form,
+            "",
+            self._audio_checkbox,
+            default_label="On",
+            is_modified_fn=lambda: self._audio_checkbox.isChecked()
+            != _DEFAULT_INCLUDE_AUDIO,
+            reset_fn=lambda: self._audio_checkbox.setChecked(_DEFAULT_INCLUDE_AUDIO),
+            stretch_control=False,
+        )
+        self._audio_checkbox.toggled.connect(sync_audio)
 
         self._preview_export_checkbox = QtWidgets.QCheckBox(
             "Preview Render in Viewport"
         )
-        self._preview_export_checkbox.setChecked(True)
+        self._preview_export_checkbox.setChecked(_DEFAULT_PREVIEW_EXPORT)
         self._preview_export_checkbox.setToolTip(
             "Display rendered frames live in the central Viewport during direct export"
         )
-        form.addRow("", self._preview_export_checkbox)
+        _btn, sync_preview_export = self._add_resettable_row(
+            form,
+            "",
+            self._preview_export_checkbox,
+            default_label="On",
+            is_modified_fn=lambda: self._preview_export_checkbox.isChecked()
+            != _DEFAULT_PREVIEW_EXPORT,
+            reset_fn=lambda: self._preview_export_checkbox.setChecked(
+                _DEFAULT_PREVIEW_EXPORT
+            ),
+            stretch_control=False,
+        )
+        self._preview_export_checkbox.toggled.connect(sync_preview_export)
         root_layout.addLayout(form)
         self._sync_fps_mode_ui()
+        self._sync_all_reset_buttons()
 
         action_row = QtWidgets.QHBoxLayout()
         self._export_btn = QtWidgets.QPushButton("Export Now")
@@ -224,7 +386,7 @@ class ExportPanel(QtWidgets.QWidget):
         outer_layout.addWidget(scroll_area)
 
     def _sync_fps_mode_ui(self) -> None:
-        fps_key = str(self._fps_combo.currentData() or "cfr:auto")
+        fps_key = str(self._fps_combo.currentData() or _DEFAULT_FPS_KEY)
         is_vfr = fps_key == "vfr"
         self._vfr_warning_label.setVisible(is_vfr)
         self._resampling_combo.setEnabled(not is_vfr)
@@ -236,7 +398,7 @@ class ExportPanel(QtWidgets.QWidget):
 
     def build_export_profile(self) -> ExportProfile:
         """Build an ``ExportProfile`` snapshot from the current form controls."""
-        fps_key = str(self._fps_combo.currentData() or "cfr:auto")
+        fps_key = str(self._fps_combo.currentData() or _DEFAULT_FPS_KEY)
         fps_mode: Literal["cfr", "vfr"]
         if fps_key == "vfr":
             fps_mode = "vfr"
@@ -245,7 +407,7 @@ class ExportPanel(QtWidgets.QWidget):
             fps_mode = "cfr"
             suffix = fps_key.split(":", 1)[1] if ":" in fps_key else "auto"
             output_fps = None if suffix == "auto" else float(suffix)
-        conv_raw = str(self._resampling_combo.currentData() or "nearest")
+        conv_raw = str(self._resampling_combo.currentData() or _DEFAULT_RESAMPLING)
         conv_mode: Literal["nearest", "frame_blend"] = (
             "frame_blend" if conv_raw == "frame_blend" else "nearest"
         )
@@ -324,6 +486,7 @@ class ExportPanel(QtWidgets.QWidget):
             else self._default_output_dir / f"visomaster_export.{container}"
         )
         self._output_path_edit.setText(str(current.with_suffix(f".{container}")))
+        self._sync_all_reset_buttons()
 
     def _on_export_clicked(self) -> None:
         if self._export_running:
