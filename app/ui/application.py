@@ -8,7 +8,13 @@ from pathlib import Path
 from PySide6 import QtWidgets
 
 from app import APP_NAME
-from app.core.paths import get_app_data_dir
+from app.core.paths import (
+    get_default_workspace_path,
+    get_recordings_dir,
+    get_settings_dir,
+    get_temp_files_dir,
+    get_workspaces_dir,
+)
 from app.engine.backends import BackendRuntime
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import PipelineExecutor
@@ -30,7 +36,7 @@ def _resolve_initial_project_path(
         if recent_path.is_file():
             return recent_path
 
-    return get_app_data_dir() / "default_workspace.viso"
+    return get_default_workspace_path()
 
 
 def run_application(
@@ -41,6 +47,12 @@ def run_application(
     """Initialize core services, load ``AppSettings``, show ``MainWindow``, and run Qt."""
     qt_app = QtWidgets.QApplication(qt_args or [APP_NAME])
     qt_app.setApplicationName(APP_NAME)
+
+    # Ensure portable project-root storage directories exist on startup.
+    get_settings_dir()
+    get_workspaces_dir()
+    get_recordings_dir()
+    get_temp_files_dir()
 
     app_repo = AppRepository()
     app_settings = app_repo.load_app_settings()

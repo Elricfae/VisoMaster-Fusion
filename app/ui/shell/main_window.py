@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import base64
+import sqlite3
 from pathlib import Path
+from typing import Literal
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app import APP_NAME, get_app_version
 from app.core.models import AppSettings, ThemeRecord, ThemeTokens
+from app.core.paths import (
+    get_settings_dir,
+    get_workspaces_dir,
+    resolve_default_output_dir,
+)
 from app.engine.backends import BackendRuntime
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import PipelineExecutor
 from app.storage.app_repo import AppRepository
+from app.storage.database import backup_sqlite_database
+from app.storage.inspector import DatabaseInspectorService
 from app.ui.shell.dock_chrome import DockReduceController
 from app.ui.shell.floating_windows import FloatingDockWindowManager
 from app.ui.shell.fullscreen_overlay import FullscreenOverlayController
@@ -21,6 +30,7 @@ from app.ui.shell.project_controller import ProjectController
 from app.ui.theme.editor_dialog import ThemeEditorDialog
 from app.ui.theme.manager import ThemeManager
 from app.ui.viewport.viewport import PreviewViewport
+from app.ui.widgets.database_inspector_dialog import DatabaseInspectorDialog
 from app.ui.widgets.export_panel import ExportPanel
 from app.ui.widgets.media_panel import MediaPanel
 from app.ui.widgets.persons_panel import PersonsPanel
@@ -61,6 +71,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._runtime = runtime
         self._executor = executor
         self._provider_actions: dict[str, QtGui.QAction] = {}
+        self._db_inspector_dialog: DatabaseInspectorDialog | None = None
+        self._skip_layout_save_on_close = False
 
         self._build_viewport_and_docks()
         self.playback = PlaybackController(
@@ -92,6 +104,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline_panel.preview_visibility_changed.connect(
             self._schedule_fit_timeline_dock
         )
+        self.export_panel.export_now_requested.connect(self._sync_inspector_export_state)
+        self.playback.export_finished.connect(self._sync_inspector_export_state)
 
         self._build_menus_and_toolbar()
         self.open_project(initial_project_path)
@@ -107,7 +121,15 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.Qt.Corner.BottomRightCorner,
             QtCore.Qt.DockWidgetArea.BottomDockWidgetArea,
         )
-        self.viewport = PreviewViewport(self)
+        initial_output_dir = resolve_default_output_dir(
+            self._app_settings.default_output_dir
+        )
+        self.viewport = PreviewViewport(self, default_output_dir=initial_output_dir)
+        self.viewport.screenshot_saved.connect(
+            lambda saved_path: self.statusBar().showMessage(
+                f"Saved frame to {Path(saved_path).name}"
+            )
+        )
         self.setCentralWidget(self.viewport)
 
         self.media_panel = MediaPanel(
@@ -119,7 +141,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.persons_panel = PersonsPanel(theme_tokens=tokens, parent=self)
         self.pipeline_panel = PipelinePanel(self._registry, self)
-        self.export_panel = ExportPanel(self)
+        self.export_panel = ExportPanel(self, default_output_dir=initial_output_dir)
         self.settings_panel = SettingsPanel(
             initial_settings=self._app_settings, parent=self
         )
@@ -213,11 +235,14 @@ class MainWindow(QtWidgets.QMainWindow):
         return dock
 
     def _build_menus_and_toolbar(self) -> None:
-        """Build File/View menus, provider shortcuts, and viewport toolbar."""
+        """Build File/View/Database menus, provider shortcuts, and viewport toolbar."""
         file_menu = self.menuBar().addMenu("&File")
-        file_menu.addAction("New Project (.viso)...", self._on_new_project)
-        file_menu.addAction("Open Project (.viso)...", self._on_open_project_dialog)
-        self._recent_menu = file_menu.addMenu("Recent Projects")
+        file_menu.addAction("New Workspace (.viso)...", self._on_new_project)
+        file_menu.addAction("Open Workspace (.viso)...", self._on_open_project_dialog)
+        file_menu.addAction("Save Workspace As...", self._on_save_workspace_as)
+        self._workspaces_menu = file_menu.addMenu("Workspaces")
+        self._workspaces_menu.aboutToShow.connect(self._populate_workspaces_menu)
+        self._recent_menu = file_menu.addMenu("Recent Workspaces")
         self._recent_menu.aboutToShow.connect(self._populate_recent_menu)
         file_menu.addSeparator()
         file_menu.addAction("Save Layout", self._save_ui_layout)
@@ -291,6 +316,36 @@ class MainWindow(QtWidgets.QMainWindow):
 
         view_menu.addAction("Theme Manager...", self._on_open_theme_editor)
 
+        db_menu = self.menuBar().addMenu("&Database")
+        self._database_menu = db_menu
+        db_menu.addAction(
+            "Database Inspector...",
+            lambda _checked=False: self._open_database_inspector("workspace"),
+        )
+        db_menu.addAction(
+            "Inspect Active Workspace...",
+            lambda _checked=False: self._open_database_inspector("workspace"),
+        )
+        db_menu.addAction(
+            "Inspect Settings Database...",
+            lambda _checked=False: self._open_database_inspector("settings"),
+        )
+        db_menu.addSeparator()
+        db_menu.addAction(
+            "Open Settings Folder",
+            lambda _checked=False: self._open_local_folder(get_settings_dir()),
+        )
+        db_menu.addAction(
+            "Open Workspaces Folder",
+            lambda _checked=False: self._open_local_folder(get_workspaces_dir()),
+        )
+        db_menu.addAction(
+            "Open Recordings Folder",
+            lambda _checked=False: self._open_local_folder(
+                resolve_default_output_dir(self._app_settings.default_output_dir)
+            ),
+        )
+
         toolbar = self.addToolBar("Main")
         self._main_toolbar = toolbar
         if toolbar is not None:
@@ -326,6 +381,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline_panel.set_max_zoom_visible_frames(
             updated_settings.timeline_max_zoom_visible_frames
         )
+        resolved_output_dir = resolve_default_output_dir(
+            updated_settings.default_output_dir
+        )
+        self.export_panel.set_default_output_dir(resolved_output_dir)
+        self.viewport.set_default_output_dir(resolved_output_dir)
         self.settings_panel.set_settings(updated_settings)
         provider_action = self._provider_actions.get(
             updated_settings.execution_provider
@@ -344,7 +404,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.apply_app_settings(updated)
 
     def _on_project_opened(self, project_name: str, ui_layout_b64: str | None) -> None:
+        self._skip_layout_save_on_close = False
         self.setWindowTitle(f"{APP_NAME} {get_app_version()} — {project_name}")
+        if (
+            self._db_inspector_dialog is not None
+            and self.controller.project_repo is not None
+        ):
+            self._db_inspector_dialog.set_active_workspace(
+                self.controller.project_repo.db_path
+            )
         if ui_layout_b64:
             self.restoreState(base64.b64decode(ui_layout_b64))
             self._dock_reducer.reconcile_after_restore_state()
@@ -430,6 +498,7 @@ class MainWindow(QtWidgets.QMainWindow):
         repo = self.controller.project_repo
         if repo is None or self.overlay_controller.is_active:
             return
+        self._skip_layout_save_on_close = False
         settings = repo.load_settings()
         raw_state = bytes(self.saveState().data())
         settings.ui_layout_b64 = base64.b64encode(raw_state).decode("ascii")
@@ -437,7 +506,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_new_project(self) -> None:
         selected, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Create VisoMaster Project", "", "VisoMaster Project (*.viso)"
+            self,
+            "Create VisoMaster Workspace",
+            str(get_workspaces_dir()),
+            "VisoMaster Workspace (*.viso)",
         )
         if selected:
             path = Path(selected)
@@ -447,33 +519,174 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_open_project_dialog(self) -> None:
         selected, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Open VisoMaster Project", "", "VisoMaster Project (*.viso)"
+            self,
+            "Open VisoMaster Workspace",
+            str(get_workspaces_dir()),
+            "VisoMaster Workspace (*.viso)",
         )
         if selected:
             self.open_project(Path(selected))
+
+    def _on_save_workspace_as(self) -> None:
+        repo = self.controller.project_repo
+        if repo is None:
+            return
+        self._save_ui_layout()
+        suggested = str(get_workspaces_dir() / f"{repo.db_path.stem}_copy.viso")
+        selected, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save Workspace As",
+            suggested,
+            "VisoMaster Workspace (*.viso)",
+        )
+        if not selected:
+            return
+        target = Path(selected)
+        if target.suffix.lower() != ".viso":
+            target = target.with_suffix(".viso")
+        if target.resolve() == repo.db_path.resolve():
+            self.statusBar().showMessage("Workspace already saved at this path")
+            return
+        try:
+            backup_sqlite_database(repo.db_path, target)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self.statusBar().showMessage(f"Failed to save workspace copy: {exc}")
+            QtWidgets.QMessageBox.warning(
+                self, "Save Workspace As Failed", str(exc)
+            )
+            return
+        self.open_project(target)
+        self.statusBar().showMessage(f"Saved workspace copy to {target.name}")
+
+    def _populate_workspaces_menu(self) -> None:
+        self._workspaces_menu.clear()
+        workspace_files = DatabaseInspectorService.list_workspace_files()
+        if not workspace_files:
+            empty = self._workspaces_menu.addAction("No workspaces in workspaces/")
+            if empty is not None:
+                empty.setEnabled(False)
+            return
+        active_path = (
+            self.controller.project_repo.db_path.resolve()
+            if self.controller.project_repo is not None
+            else None
+        )
+        for ws_path in workspace_files:
+            action = self._workspaces_menu.addAction(ws_path.name)
+            if action is not None:
+                action.setCheckable(True)
+                action.setChecked(
+                    active_path is not None and ws_path.resolve() == active_path
+                )
+                action.triggered.connect(
+                    lambda _checked=False, target=ws_path: self.open_project(target)
+                )
+
+    def _open_local_folder(self, folder_path: Path) -> None:
+        folder_path.mkdir(parents=True, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(folder_path)))
+
+    def _open_database_inspector(
+        self, mode: Literal["workspace", "settings"] = "workspace"
+    ) -> DatabaseInspectorDialog:
+        if self._db_inspector_dialog is None:
+            active_ws = (
+                self.controller.project_repo.db_path
+                if self.controller.project_repo is not None
+                else None
+            )
+            dialog = DatabaseInspectorDialog(
+                app_db_path=self._app_repo.db_path,
+                active_workspace_path=active_ws,
+                is_export_running_fn=lambda: self.controller.is_export_in_progress,
+                parent=self,
+            )
+            dialog.settings_db_modified.connect(
+                self._on_settings_db_modified_externally
+            )
+            dialog.workspace_db_modified.connect(
+                self._on_workspace_db_modified_externally
+            )
+            dialog.open_workspace_requested.connect(self.open_project)
+            dialog.ui_layout_reset.connect(self._on_workspace_ui_layout_reset)
+            self._db_inspector_dialog = dialog
+        self._db_inspector_dialog.show_mode(mode)
+        return self._db_inspector_dialog
+
+    def _sync_inspector_export_state(self, *_args: object) -> None:
+        if self._db_inspector_dialog is not None:
+            self._db_inspector_dialog.sync_export_state()
+
+    def _on_workspace_ui_layout_reset(self, reset_path: Path) -> None:
+        repo = self.controller.project_repo
+        if repo is None:
+            return
+        try:
+            same = Path(reset_path).resolve() == repo.db_path.resolve()
+        except OSError:
+            same = str(reset_path) == str(repo.db_path)
+        if same:
+            self._skip_layout_save_on_close = True
+
+    def _on_settings_db_modified_externally(self) -> None:
+        reloaded_settings = self._app_repo.load_app_settings()
+        if reloaded_settings != self._app_settings:
+            self.apply_app_settings(reloaded_settings)
+        stored_theme_id = self._app_repo.get_active_theme_id()
+        if stored_theme_id != self._theme_manager.active_theme.id:
+            self._theme_manager.apply_theme(stored_theme_id, persist=False)
+        self.controller.refresh_jobs_panel()
+
+    def _on_workspace_db_modified_externally(self, modified_path: Path) -> None:
+        repo = self.controller.project_repo
+        if repo is None:
+            return
+        try:
+            same = Path(modified_path).resolve() == repo.db_path.resolve()
+        except OSError:
+            same = str(modified_path) == str(repo.db_path)
+        if not same:
+            return
+        settings = self.controller.reload_from_active_db()
+        if settings is not None:
+            self.setWindowTitle(f"{APP_NAME} {get_app_version()} — {settings.name}")
+        self.statusBar().showMessage("Reloaded workspace from SQLite database")
 
     def _populate_recent_menu(self) -> None:
         self._recent_menu.clear()
         recent_items = self._app_repo.list_recent_projects(limit=8)
         if not recent_items:
-            empty = self._recent_menu.addAction("No recent projects")
+            empty = self._recent_menu.addAction("No recent workspaces")
             if empty is not None:
                 empty.setEnabled(False)
             return
         for project_path, project_name in recent_items:
-            action = self._recent_menu.addAction(
-                f"{project_name} ({project_path.name})"
-            )
-            action.triggered.connect(
-                lambda _checked=False, target=project_path: self.open_project(target)
-            )
+            if project_path.is_file():
+                action = self._recent_menu.addAction(
+                    f"{project_name} ({project_path.name})"
+                )
+                if action is not None:
+                    action.triggered.connect(
+                        lambda _checked=False, target=project_path: self.open_project(
+                            target
+                        )
+                    )
+            else:
+                missing = self._recent_menu.addAction(
+                    f"{project_name} ({project_path.name} — missing)"
+                )
+                if missing is not None:
+                    missing.setEnabled(False)
 
     def _on_open_theme_editor(self) -> None:
         ThemeEditorDialog(self._theme_manager, self).exec()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._db_inspector_dialog is not None:
+            self._db_inspector_dialog.close()
         if self.overlay_controller.is_active:
             self.overlay_controller.exit_fullscreen()
-        self._save_ui_layout()
+        if not self._skip_layout_save_on_close:
+            self._save_ui_layout()
         self.controller.shutdown()
         super().closeEvent(event)

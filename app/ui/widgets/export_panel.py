@@ -6,9 +6,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.core.models import ExportProfile, JobRecord
+from app.core.paths import get_recordings_dir
 from app.ui.widgets.responsive_layout import FlowLayout
 
 
@@ -22,10 +23,45 @@ class ExportPanel(QtWidgets.QWidget):
     cancel_queue_requested = QtCore.Signal()
     clear_finished_jobs_requested = QtCore.Signal()
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        default_output_dir: Path | None = None,
+    ) -> None:
         super().__init__(parent)
         self._export_running = False
+        self._default_output_dir = (
+            Path(default_output_dir)
+            if default_output_dir is not None
+            else get_recordings_dir()
+        )
         self._build_ui()
+
+    @property
+    def default_output_dir(self) -> Path:
+        """Return the active default output directory for recordings."""
+        return self._default_output_dir
+
+    def set_default_output_dir(self, output_dir: Path) -> None:
+        """Update the default output folder, re-pointing untouched default paths live."""
+        new_dir = Path(output_dir)
+        old_dir = self._default_output_dir
+        current_text = self._output_path_edit.text().strip()
+        ext = self._container_combo.currentText() or "mp4"
+
+        if not current_text:
+            self._output_path_edit.setText(str(new_dir / f"visomaster_export.{ext}"))
+        else:
+            current_path = Path(current_text)
+            try:
+                same_parent = current_path.parent.resolve() == old_dir.resolve()
+            except OSError:
+                same_parent = str(current_path.parent) == str(old_dir)
+            if same_parent:
+                self._output_path_edit.setText(str(new_dir / current_path.name))
+
+        self._default_output_dir = new_dir
 
     def _build_ui(self) -> None:
         """Build scrollable encoding profile form, progress bar, and SQLite Jobs list."""
@@ -48,13 +84,18 @@ class ExportPanel(QtWidgets.QWidget):
         )
         path_row = QtWidgets.QHBoxLayout()
         self._output_path_edit = QtWidgets.QLineEdit(
-            str(Path.home() / "visomaster_export.mp4")
+            str(self._default_output_dir / "visomaster_export.mp4")
         )
         browse_btn = QtWidgets.QPushButton("...")
         browse_btn.setFixedWidth(28)
+        browse_btn.setToolTip("Choose export output file")
         browse_btn.clicked.connect(self._on_browse_output)
+        open_folder_btn = QtWidgets.QPushButton("Open")
+        open_folder_btn.setToolTip("Open output folder in file explorer")
+        open_folder_btn.clicked.connect(self._on_open_output_folder)
         path_row.addWidget(self._output_path_edit, stretch=1)
         path_row.addWidget(browse_btn)
+        path_row.addWidget(open_folder_btn)
         form.addRow("Output:", path_row)
 
         self._container_combo = QtWidgets.QComboBox()
@@ -249,17 +290,39 @@ class ExportPanel(QtWidgets.QWidget):
 
     def _on_browse_output(self) -> None:
         ext = self._container_combo.currentText()
+        current_text = self._output_path_edit.text().strip()
+        start_path = (
+            current_text
+            if current_text
+            else str(self._default_output_dir / f"visomaster_export.{ext}")
+        )
+        self._default_output_dir.mkdir(parents=True, exist_ok=True)
         selected, _ = QtWidgets.QFileDialog.getSaveFileName(
             self,
             "Export Output Video",
-            self._output_path_edit.text(),
+            start_path,
             f"Video (*.{ext})",
         )
         if selected:
             self._output_path_edit.setText(selected)
 
+    def _on_open_output_folder(self) -> None:
+        current_text = self._output_path_edit.text().strip()
+        target_dir = (
+            Path(current_text).parent if current_text else self._default_output_dir
+        )
+        if not target_dir.exists():
+            target_dir = self._default_output_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(target_dir)))
+
     def _sync_output_extension(self, container: str) -> None:
-        current = Path(self._output_path_edit.text().strip() or "export.mp4")
+        raw_text = self._output_path_edit.text().strip()
+        current = (
+            Path(raw_text)
+            if raw_text
+            else self._default_output_dir / f"visomaster_export.{container}"
+        )
         self._output_path_edit.setText(str(current.with_suffix(f".{container}")))
 
     def _on_export_clicked(self) -> None:

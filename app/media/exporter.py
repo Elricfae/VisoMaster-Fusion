@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,7 +26,7 @@ from app.core.models import (
     TimelineClip,
     TimelineTransition,
 )
-from app.core.paths import get_app_data_dir
+from app.core.paths import get_job_snapshots_dir, get_temp_files_dir
 from app.engine.backends import BackendRuntime
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import PipelineExecutor
@@ -42,6 +41,7 @@ from app.media.render_plan import (
     sample_cfr_frame,
 )
 from app.storage.app_repo import AppRepository
+from app.storage.database import backup_sqlite_database
 from app.storage.project_repo import ProjectRepository
 
 logger = logging.getLogger(__name__)
@@ -137,18 +137,7 @@ def snapshot_project_db(
     source_viso_path: Path, snapshot_dir: Path, job_id: str
 ) -> Path:
     """Safely snapshot an open WAL-mode ``.viso`` DB using ``sqlite3.Connection.backup``."""
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_path = snapshot_dir / f"{job_id}.viso"
-
-    source_conn = sqlite3.connect(str(source_viso_path), timeout=15.0)
-    target_conn = sqlite3.connect(str(snapshot_path))
-    try:
-        # SQLite's online backup API merges any pending WAL frames consistently.
-        source_conn.backup(target_conn)
-    finally:
-        target_conn.close()
-        source_conn.close()
-    return snapshot_path
+    return backup_sqlite_database(source_viso_path, snapshot_dir / f"{job_id}.viso")
 
 
 class _ExportFrameRenderer:
@@ -327,7 +316,9 @@ class VideoExporter:
                     )
 
         try:
-            with tempfile.TemporaryDirectory(prefix="viso_export_") as temp_root:
+            with tempfile.TemporaryDirectory(
+                prefix="viso_export_", dir=str(get_temp_files_dir())
+            ) as temp_root:
                 temp_dir = Path(temp_root)
                 audio_wav: Path | None = None
                 if export_profile.include_audio:
@@ -692,7 +683,7 @@ class JobQueueRunner:
             project_path=str(source_viso_path),
             export_profile=export_profile,
         )
-        snapshot_dir = get_app_data_dir() / "job_snapshots"
+        snapshot_dir = get_job_snapshots_dir()
         snapshot_path = snapshot_project_db(source_viso_path, snapshot_dir, job.id)
         job.snapshot_path = str(snapshot_path)
         self._app_repo.upsert_job(job)

@@ -7,6 +7,7 @@ import sys
 from PySide6 import QtCore, QtWidgets
 
 from app.core.models import AppSettings
+from app.core.paths import get_recordings_dir
 
 _PROVIDER_OPTIONS: tuple[tuple[str, str], ...] = (
     ("CUDA (Default)", "cuda"),
@@ -150,6 +151,35 @@ class SettingsPanel(QtWidgets.QWidget):
         )
         media_form.addRow("", self._confirm_trash_cb)
         content_layout.addWidget(media_box)
+
+        # Group 4: Output & Storage
+        output_box = QtWidgets.QGroupBox("Output & Storage")
+        output_form = QtWidgets.QFormLayout(output_box)
+        output_form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
+
+        output_dir_row = QtWidgets.QHBoxLayout()
+        self._output_dir_edit = QtWidgets.QLineEdit()
+        self._output_dir_edit.setPlaceholderText(str(get_recordings_dir()))
+        self._output_dir_edit.setToolTip(
+            "Default folder for exported videos and saved frame screenshots. "
+            "Leave blank to use the project-root recordings/ folder."
+        )
+        browse_out_btn = QtWidgets.QPushButton("...")
+        browse_out_btn.setFixedWidth(28)
+        browse_out_btn.setToolTip("Choose default output folder")
+        browse_out_btn.clicked.connect(self._on_browse_output_dir)
+
+        reset_out_btn = QtWidgets.QPushButton("Reset")
+        reset_out_btn.setToolTip("Reset to project-root recordings/ folder")
+        reset_out_btn.clicked.connect(self._output_dir_edit.clear)
+
+        output_dir_row.addWidget(self._output_dir_edit, stretch=1)
+        output_dir_row.addWidget(browse_out_btn)
+        output_dir_row.addWidget(reset_out_btn)
+        output_form.addRow("Default Output Folder:", output_dir_row)
+        content_layout.addWidget(output_box)
         content_layout.addStretch(1)
 
         scroll_area.setWidget(content)
@@ -187,6 +217,7 @@ class SettingsPanel(QtWidgets.QWidget):
         self._image_dur_spin.setValue(app_settings.default_image_duration_sec)
         self._show_labels_cb.setChecked(app_settings.show_media_card_labels)
         self._confirm_trash_cb.setChecked(app_settings.confirm_delete_to_trash)
+        self._output_dir_edit.setText(app_settings.default_output_dir)
 
     def current_settings(self) -> AppSettings:
         """Collect current form values into a validated ``AppSettings`` model."""
@@ -205,7 +236,16 @@ class SettingsPanel(QtWidgets.QWidget):
             audio_enabled_by_default=self._audio_default_cb.isChecked(),
             confirm_delete_to_trash=self._confirm_trash_cb.isChecked(),
             show_media_card_labels=self._show_labels_cb.isChecked(),
+            default_output_dir=self._output_dir_edit.text().strip(),
         )
+
+    def _on_browse_output_dir(self) -> None:
+        start_dir = self._output_dir_edit.text().strip() or str(get_recordings_dir())
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select Default Output Folder", start_dir
+        )
+        if chosen:
+            self._output_dir_edit.setText(chosen)
 
     def _on_apply_clicked(self) -> None:
         self.settings_applied.emit(self.current_settings())

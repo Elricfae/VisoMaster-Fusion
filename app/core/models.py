@@ -235,3 +235,4 @@ class AppSettings(DomainModel):
     audio_enabled_by_default: bool = True
     confirm_delete_to_trash: bool = True
     show_media_card_labels: bool = True
+    default_output_dir: str = ""

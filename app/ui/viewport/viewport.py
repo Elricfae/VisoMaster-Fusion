@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
+
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
+
+from app.core.paths import get_recordings_dir
 
 
 def _rgb_array_to_pixmap(frame_rgb: np.ndarray) -> QtGui.QPixmap:
@@ -29,9 +34,20 @@ class PreviewViewport(QtWidgets.QGraphicsView):
     fullscreen_toggle_requested = QtCore.Signal()
     split_toggle_requested = QtCore.Signal(bool)
     auto_fit_changed = QtCore.Signal(bool)
+    screenshot_saved = QtCore.Signal(str)
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        default_output_dir: Path | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._default_output_dir = (
+            Path(default_output_dir)
+            if default_output_dir is not None
+            else get_recordings_dir()
+        )
         self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self._scene = QtWidgets.QGraphicsScene(self)
@@ -84,6 +100,15 @@ class PreviewViewport(QtWidgets.QGraphicsView):
             QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents
         )
         self._source_badge.hide()
+
+    @property
+    def default_output_dir(self) -> Path:
+        """Return the active default output directory for saved frame screenshots."""
+        return self._default_output_dir
+
+    def set_default_output_dir(self, output_dir: Path) -> None:
+        """Update the default output folder used for saved frame screenshots."""
+        self._default_output_dir = Path(output_dir)
 
     @property
     def auto_fit_enabled(self) -> bool:
@@ -197,6 +222,10 @@ class PreviewViewport(QtWidgets.QGraphicsView):
         pixmap = self._pixmap_item.pixmap()
         if not pixmap.isNull():
             menu.addSeparator()
+            menu.addAction(
+                "Quick Save Frame to Recordings (PNG)",
+                self.quick_save_screenshot,
+            )
             menu.addAction("Save Frame Screenshot (PNG)...", self._save_screenshot)
             menu.addAction(
                 "Copy Frame to Clipboard",
@@ -204,16 +233,42 @@ class PreviewViewport(QtWidgets.QGraphicsView):
             )
         menu.exec(self.viewport().mapToGlobal(point))
 
+    def _build_default_screenshot_path(self) -> Path:
+        """Return a collision-free timestamped PNG path inside ``default_output_dir``."""
+        self._default_output_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidate = self._default_output_dir / f"frame_{stamp}.png"
+        counter = 2
+        while candidate.exists():
+            candidate = self._default_output_dir / f"frame_{stamp}_{counter}.png"
+            counter += 1
+        return candidate
+
+    def quick_save_screenshot(self) -> Path | None:
+        """Save the current viewport frame directly into ``default_output_dir`` as PNG."""
+        pixmap = self._pixmap_item.pixmap()
+        if pixmap.isNull():
+            return None
+        target_path = self._build_default_screenshot_path()
+        if pixmap.save(str(target_path), "PNG"):
+            self.screenshot_saved.emit(str(target_path))
+            return target_path
+        return None
+
     def _save_screenshot(self) -> None:
-        """Save the currently displayed frame to a PNG file."""
+        """Save the currently displayed frame to a PNG file (defaulting to recordings/)."""
         pixmap = self._pixmap_item.pixmap()
         if pixmap.isNull():
             return
+        suggested_path = self._build_default_screenshot_path()
         selected, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save Frame Screenshot", "frame.png", "PNG Image (*.png)"
+            self,
+            "Save Frame Screenshot",
+            str(suggested_path),
+            "PNG Image (*.png)",
         )
-        if selected:
-            pixmap.save(selected, "PNG")
+        if selected and pixmap.save(selected, "PNG"):
+            self.screenshot_saved.emit(selected)
 
     def _refresh_composed_pixmap(self) -> bool:
         """Build the final displayed pixmap; returns ``True`` if scene size changed."""

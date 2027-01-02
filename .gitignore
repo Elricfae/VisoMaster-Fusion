@@ -67,6 +67,13 @@ test_frames*/
 test_videos*/
 presets/
 profiles/face_editor/
-temp_files/
+temp_files/*
+!temp_files/.gitkeep
 benchmark/
 crash_logs/
+settings/*
+!settings/.gitkeep
+workspaces/*
+!workspaces/.gitkeep
+recordings/*
+!recordings/.gitkeep

@@ -15,6 +15,7 @@ from app.core.models import (
     MediaAsset,
     PersonRecord,
     PipelineStageConfig,
+    ProjectSettings,
     TimelineClip,
     TimelineTarget,
     TimelineTransition,
@@ -371,6 +372,26 @@ class ProjectController(QtCore.QObject):
             frames_per_second=self._snapshot.settings.frames_per_second,
             transitions=self._snapshot.transitions,
         )
+
+    @property
+    def is_export_in_progress(self) -> bool:
+        """Return ``True`` while a direct export is actively reading the workspace."""
+        return self._export_in_progress
+
+    def refresh_jobs_panel(self) -> None:
+        """Reload the SQLite Jobs list from ``settings/app_data.db``."""
+        self._refresh_jobs_panel()
+
+    def reload_from_active_db(self) -> ProjectSettings | None:
+        """Reload in-memory snapshot and UI panels after external SQLite edits."""
+        if self.project_repo is None:
+            return None
+        self._snapshot = self._build_snapshot()
+        self._reconcile_editor_project_fps()
+        self._reconcile_editor_crossfades()
+        self.refresh_panels()
+        self._refresh_editor_frame_if_idle()
+        return self._snapshot.settings if self._snapshot is not None else None
 
     def shutdown(self) -> None:
         self._media_panel.shutdown_scanner()

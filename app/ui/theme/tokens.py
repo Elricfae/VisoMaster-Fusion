@@ -58,6 +58,10 @@ QFrame[role="card"], QFrame[role="overlay"] {
     border-radius: 6px;
 }
 
+QFrame[role="card"] QLabel {
+    background-color: transparent;
+}
+
 QFrame[role="timeline_lane"] {
     background-color: $bg_surface;
     border: 1px solid $border;
@@ -135,6 +139,11 @@ QPushButton, QToolButton {
     border: 1px solid $border;
     border-radius: 4px;
     padding: 4px 10px;
+    outline: 0;
+}
+
+QPushButton:focus, QToolButton:focus {
+    outline: 0;
 }
 
 QPushButton:hover, QToolButton:hover {
@@ -176,7 +185,7 @@ QPushButton:disabled, QToolButton:disabled {
     background-color: $bg_surface;
 }
 
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QListWidget, QScrollArea {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QListWidget, QScrollArea, QPlainTextEdit, QTableWidget, QTableView {
     background-color: $bg_surface;
     color: $text_primary;
     border: 1px solid $border;
@@ -184,13 +193,79 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QListWidget, QScrollA
     padding: 3px 6px;
 }
 
-QLineEdit[role="mono"], QSpinBox[role="mono"], QTimeEdit[role="mono"] {
+QTableWidget, QTableView {
+    padding: 0px;
+    gridline-color: $border;
+    alternate-background-color: $bg_elevated;
+    outline: 0;
+}
+
+QListWidget {
+    outline: 0;
+}
+
+QListWidget::item, QTableWidget::item, QTableView::item {
+    outline: 0;
+}
+
+QListWidget::item:focus, QTableWidget::item:focus, QTableView::item:focus {
+    outline: 0;
+    border: none;
+}
+
+QListWidget[role="inspector_list"] {
+    padding: 4px;
+    outline: 0;
+}
+
+QListWidget[role="inspector_list"]::item {
+    padding: 5px 8px;
+    border-radius: 4px;
+    margin-bottom: 2px;
+    border: none;
+    outline: 0;
+}
+
+QListWidget[role="inspector_list"]::item:hover:!selected {
+    background-color: $bg_elevated;
+    color: $text_primary;
+}
+
+QListWidget[role="inspector_list"]::item:selected {
+    background-color: $accent;
+    color: $bg_base;
+    font-weight: 600;
+    border: none;
+    outline: 0;
+}
+
+QLineEdit[role="mono"], QSpinBox[role="mono"], QTimeEdit[role="mono"], QPlainTextEdit[role="mono"] {
     font-family: "$font_mono";
 }
 
-QListWidget::item:selected, QMenu::item:selected {
+QListWidget::item:selected, QMenu::item:selected, QTableWidget::item:selected, QTableView::item:selected {
     background-color: $accent;
     color: $bg_base;
+}
+
+QTableCornerButton::section {
+    background-color: $bg_header;
+    border: 1px solid $border;
+}
+
+QSplitter::handle {
+    background-color: transparent;
+}
+
+QSplitter::handle:hover {
+    background-color: $accent;
+}
+
+QFrame[role="inspector_divider"] {
+    background-color: $border;
+    max-height: 1px;
+    min-height: 1px;
+    border: none;
 }
 
 QMenuBar, QMenu, QToolBar, QStatusBar {
@@ -255,22 +330,92 @@ QTabWidget::pane {
     border-top: none;
 }
 
+QTabBar {
+    qproperty-drawBase: 0;
+    background-color: transparent;
+    border: none;
+    outline: 0;
+}
+
 QTabBar::tab {
     background-color: $bg_header;
     color: $text_secondary;
     border: 1px solid $border;
-    padding: 4px 10px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    margin-right: 2px;
+    padding: 5px 12px;
+    outline: 0;
 }
 
 QTabBar::tab:selected {
     background-color: $bg_surface;
     color: $text_primary;
+    border-color: $border;
     border-bottom: 2px solid $accent;
+    font-weight: 600;
+    outline: 0;
+}
+
+QTabBar::tab:focus {
+    outline: 0;
 }
 
 QTabBar::tab:hover:!selected {
     background-color: $bg_elevated;
     color: $text_primary;
+}
+
+QScrollBar:vertical {
+    background-color: $bg_surface;
+    width: 10px;
+    margin: 0px;
+    border: none;
+}
+
+QScrollBar::handle:vertical {
+    background-color: $bg_elevated;
+    min-height: 24px;
+    border-radius: 4px;
+    margin: 2px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background-color: $accent;
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
+
+QScrollBar:horizontal {
+    background-color: $bg_surface;
+    height: 10px;
+    margin: 0px;
+    border: none;
+}
+
+QScrollBar::handle:horizontal {
+    background-color: $bg_elevated;
+    min-width: 24px;
+    border-radius: 4px;
+    margin: 2px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background-color: $accent;
+}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
 }
 
 QHeaderView::section {

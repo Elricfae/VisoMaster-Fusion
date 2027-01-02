@@ -10,8 +10,48 @@ import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 MigrationStep = tuple[int, Callable[[sqlite3.Connection], None]]
+
+
+def backup_sqlite_database(source_path: Path, target_path: Path) -> Path:
+    """Safely back up a WAL-mode SQLite file atomically via ``sqlite3.Connection.backup``."""
+    source = Path(source_path)
+    target = Path(target_path)
+    try:
+        same_target = source.resolve() == target.resolve()
+    except OSError:
+        same_target = str(source) == str(target)
+    if same_target:
+        raise ValueError("Source and target database paths must differ.")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{uuid4().hex[:8]}.backup.tmp")
+
+    source_conn = sqlite3.connect(str(source), timeout=15.0)
+    target_conn = sqlite3.connect(str(tmp_path))
+    try:
+        # SQLite's live local backup API merges any pending WAL frames cleanly on disk (no network).
+        source_conn.backup(target_conn)
+    except Exception:
+        target_conn.close()
+        source_conn.close()
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    else:
+        target_conn.close()
+        source_conn.close()
+
+    # Clear any stale WAL/SHM sidecars from an overwritten destination DB before swap.
+    for sidecar_suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{target}{sidecar_suffix}")
+        if sidecar.exists():
+            sidecar.unlink(missing_ok=True)
+
+    tmp_path.replace(target)
+    return target
 
 
 class SQLiteDatabase:
