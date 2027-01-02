@@ -26,6 +26,13 @@ def get_modules_dir() -> Path:
     return get_project_root() / "modules"
 
 
+def get_themes_dir() -> Path:
+    """Return the app-root ``themes/`` directory for accessible, shareable themes."""
+    themes_dir = get_project_root() / "themes"
+    themes_dir.mkdir(parents=True, exist_ok=True)
+    return themes_dir
+
+
 def get_app_data_dir() -> Path:
     """Return the OS-appropriate user data directory, creating it if missing."""
     if sys.platform == "win32":

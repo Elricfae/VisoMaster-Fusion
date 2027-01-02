@@ -1,0 +1,20 @@
+{
+  "id": "midnight",
+  "name": "Midnight Slate",
+  "is_builtin": true,
+  "tokens": {
+    "bg_base": "#0b0f17",
+    "bg_surface": "#131926",
+    "bg_header": "#182032",
+    "bg_elevated": "#1d2638",
+    "text_primary": "#edf2fa",
+    "text_secondary": "#9aa7bd",
+    "text_muted": "#637089",
+    "accent": "#5b8def",
+    "danger": "#e05a6d",
+    "border": "#26324a",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "monokai",
+  "name": "Monokai",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#1e1f1a",
+    "bg_surface": "#272822",
+    "bg_header": "#323228",
+    "bg_elevated": "#3e3d32",
+    "text_primary": "#f8f8f2",
+    "text_secondary": "#cfcfc2",
+    "text_muted": "#8b8876",
+    "accent": "#66d9ef",
+    "danger": "#f92672",
+    "border": "#75715e",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

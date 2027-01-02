@@ -1,0 +1,20 @@
+{
+  "id": "dark_blue",
+  "name": "Dark Blue",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#121a22",
+    "bg_surface": "#162029",
+    "bg_header": "#1c2a36",
+    "bg_elevated": "#22313f",
+    "text_primary": "#d6e7ee",
+    "text_secondary": "#9fb8c4",
+    "text_muted": "#748892",
+    "accent": "#4facc9",
+    "danger": "#e05a5a",
+    "border": "#32506b",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

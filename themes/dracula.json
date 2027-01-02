@@ -1,0 +1,20 @@
+{
+  "id": "dracula",
+  "name": "Dracula",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#21222c",
+    "bg_surface": "#282a36",
+    "bg_header": "#343746",
+    "bg_elevated": "#44475a",
+    "text_primary": "#f8f8f2",
+    "text_secondary": "#c6c8d8",
+    "text_muted": "#8b90a7",
+    "accent": "#bd93f9",
+    "danger": "#ff5555",
+    "border": "#6272a4",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

@@ -150,10 +150,11 @@ class KeyframeRecord(DomainModel):
 
 
 class ThemeTokens(DomainModel):
-    """Minimal 12-token palette and typography contract for the Theme Manager."""
+    """Minimal 13-token palette and typography contract for the Theme Manager."""
 
     bg_base: str = "#121417"
     bg_surface: str = "#1a1d22"
+    bg_header: str = "#20252d"
     bg_elevated: str = "#242931"
     text_primary: str = "#e8ecf1"
     text_secondary: str = "#a6b0bd"

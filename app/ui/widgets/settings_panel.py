@@ -54,8 +54,15 @@ class SettingsPanel(QtWidgets.QWidget):
         # Group 1: Inference & Execution Providers
         infer_box = QtWidgets.QGroupBox("Inference & Providers")
         infer_form = QtWidgets.QFormLayout(infer_box)
+        infer_form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
 
         self._provider_combo = QtWidgets.QComboBox()
+        self._provider_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._provider_combo.setMinimumContentsLength(8)
         for label, key in _PROVIDER_OPTIONS:
             self._provider_combo.addItem(label, key)
         infer_form.addRow("Execution Provider:", self._provider_combo)
@@ -78,8 +85,15 @@ class SettingsPanel(QtWidgets.QWidget):
         # Group 2: Video Decoding & Playback
         decode_box = QtWidgets.QGroupBox("Video Decoding & Playback")
         decode_form = QtWidgets.QFormLayout(decode_box)
+        decode_form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
 
         self._decoder_combo = QtWidgets.QComboBox()
+        self._decoder_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._decoder_combo.setMinimumContentsLength(8)
         for label, key in _DECODER_OPTIONS:
             self._decoder_combo.addItem(label, key)
         decode_form.addRow("Video Decoder:", self._decoder_combo)
@@ -100,6 +114,9 @@ class SettingsPanel(QtWidgets.QWidget):
         # Group 3: Thumbnails & Media Bin
         media_box = QtWidgets.QGroupBox("Thumbnails & Media Bin")
         media_form = QtWidgets.QFormLayout(media_box)
+        media_form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
 
         self._thumb_quality_spin = QtWidgets.QSpinBox()
         self._thumb_quality_spin.setRange(50, 95)

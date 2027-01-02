@@ -78,6 +78,10 @@ class TimelineLaneWidget(QtWidgets.QFrame):
 
         # Tier 1: Compact lane header (active badge, title, elided summary, per-lane zoom)
         self._header_widget = _ClickableStripWidget(self)
+        self._header_widget.setProperty("role", "lane_header")
+        self._header_widget.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True
+        )
         self._header_widget.clicked.connect(self.activated.emit)
         header_layout = QtWidgets.QHBoxLayout(self._header_widget)
         header_layout.setContentsMargins(0, 0, 0, 0)

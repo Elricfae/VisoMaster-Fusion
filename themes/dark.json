@@ -1,0 +1,20 @@
+{
+  "id": "dark",
+  "name": "VisoMaster Dark",
+  "is_builtin": true,
+  "tokens": {
+    "bg_base": "#121417",
+    "bg_surface": "#1a1d22",
+    "bg_header": "#20252d",
+    "bg_elevated": "#242931",
+    "text_primary": "#e8ecf1",
+    "text_secondary": "#a6b0bd",
+    "text_muted": "#6f7a88",
+    "accent": "#4090a3",
+    "danger": "#d9534f",
+    "border": "#2f3640",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "true_dark",
+  "name": "True Dark",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#101010",
+    "bg_surface": "#141414",
+    "bg_header": "#1b1b1b",
+    "bg_elevated": "#242424",
+    "text_primary": "#f0f0f0",
+    "text_secondary": "#b0b0b0",
+    "text_muted": "#6a6a6a",
+    "accent": "#4090a3",
+    "danger": "#d9534f",
+    "border": "#363636",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "light",
+  "name": "Studio Light",
+  "is_builtin": true,
+  "tokens": {
+    "bg_base": "#eef1f5",
+    "bg_surface": "#ffffff",
+    "bg_header": "#dce2ea",
+    "bg_elevated": "#e2e7ee",
+    "text_primary": "#18202c",
+    "text_secondary": "#475569",
+    "text_muted": "#7a8799",
+    "accent": "#2b7a91",
+    "danger": "#c93b3b",
+    "border": "#cbd4e1",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

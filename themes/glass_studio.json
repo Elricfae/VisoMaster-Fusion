@@ -1,0 +1,20 @@
+{
+  "id": "glass_studio",
+  "name": "Glass Studio",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#051424",
+    "bg_surface": "#0d1c2d",
+    "bg_header": "#122131",
+    "bg_elevated": "#1c2b3c",
+    "text_primary": "#d4e4fa",
+    "text_secondary": "#93a7bf",
+    "text_muted": "#5b6f86",
+    "accent": "#4cd7f6",
+    "danger": "#f26d7d",
+    "border": "#273647",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

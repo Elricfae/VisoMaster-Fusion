@@ -347,7 +347,7 @@ class MediaCardDelegate(QtWidgets.QStyledItemDelegate):
         title = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
 
         bg = QtGui.QColor(
-            self._tokens.bg_elevated if is_hovered else self._tokens.bg_surface
+            self._tokens.bg_elevated if is_hovered else self._tokens.bg_header
         )
         border = QtGui.QColor(
             self._tokens.accent if is_hovered else self._tokens.border

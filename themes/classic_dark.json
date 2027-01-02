@@ -1,0 +1,20 @@
+{
+  "id": "classic_dark",
+  "name": "Classic Dark",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#161d24",
+    "bg_surface": "#1c232a",
+    "bg_header": "#212b34",
+    "bg_elevated": "#25313b",
+    "text_primary": "#d6e7ee",
+    "text_secondary": "#a3bac4",
+    "text_muted": "#788892",
+    "accent": "#4facc9",
+    "danger": "#d9534f",
+    "border": "#34495e",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

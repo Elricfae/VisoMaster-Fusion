@@ -1,0 +1,20 @@
+{
+  "id": "windows11_dark",
+  "name": "Windows 11 Dark",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#181818",
+    "bg_surface": "#1c1c1c",
+    "bg_header": "#222222",
+    "bg_elevated": "#2a2a2a",
+    "text_primary": "#f3f3f3",
+    "text_secondary": "#b8b8b8",
+    "text_muted": "#7a7a7a",
+    "accent": "#409ecf",
+    "danger": "#e05a5a",
+    "border": "#343434",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

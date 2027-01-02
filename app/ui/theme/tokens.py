@@ -23,11 +23,33 @@ QMainWindow::separator {
 }
 
 QDockWidget::title {
-    background-color: $bg_surface;
+    background-color: $bg_header;
     color: $text_secondary;
     padding: 5px 8px;
+    border-top: 1px solid $border;
     border-bottom: 1px solid $border;
     font-weight: 600;
+}
+
+QFrame[role="dock_header"] {
+    background-color: $bg_header;
+    border-bottom: 1px solid $border;
+}
+
+QFrame[role="dock_header"] QLabel {
+    background-color: transparent;
+    color: $text_secondary;
+    font-weight: 600;
+}
+
+QWidget[role="lane_header"] {
+    background-color: $bg_header;
+    border-radius: 3px;
+    padding: 2px 4px;
+}
+
+QWidget[role="lane_header"] QLabel {
+    background-color: transparent;
 }
 
 QFrame[role="card"], QFrame[role="overlay"] {
@@ -46,7 +68,7 @@ QFrame[role="timeline_lane"][active="true"] {
     border: 1.5px solid $accent;
 }
 
-QLabel[role="lane_badge"] {
+QLabel[role="lane_badge"], QWidget[role="lane_header"] QLabel[role="lane_badge"] {
     background-color: $accent;
     color: $bg_base;
     font-size: 8pt;
@@ -55,7 +77,7 @@ QLabel[role="lane_badge"] {
     padding: 1px 5px;
 }
 
-QLabel[role="warning_badge"] {
+QLabel[role="warning_badge"], QWidget[role="lane_header"] QLabel[role="warning_badge"] {
     background-color: rgba(217, 83, 79, 28);
     color: $danger;
     border: 1px solid $danger;
@@ -124,6 +146,24 @@ QPushButton:pressed, QToolButton:checked {
     color: $bg_base;
 }
 
+QToolButton[role="header_icon"] {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 1px;
+}
+
+QToolButton[role="header_icon"]:hover {
+    background-color: $bg_elevated;
+    border-color: $border;
+}
+
+QToolButton[role="header_icon"]:checked {
+    background-color: $accent;
+    border-color: $accent;
+    color: $bg_base;
+}
+
 QToolButton[role="danger_toggle"]:checked {
     background-color: $danger;
     border-color: $danger;
@@ -157,6 +197,112 @@ QMenuBar, QMenu, QToolBar, QStatusBar {
     background-color: $bg_surface;
     color: $text_primary;
     border-color: $border;
+}
+
+QMenuBar {
+    border-bottom: 1px solid $border;
+}
+
+QToolBar#toolbar_main {
+    background-color: $bg_surface;
+    color: $text_primary;
+    border: none;
+    border-bottom: 1px solid $border;
+    padding: 3px 8px;
+    spacing: 6px;
+}
+
+QFrame[role="dock_rail"], QToolBar[role="dock_rail"] {
+    background-color: $bg_header;
+    border: none;
+    padding: 2px;
+    spacing: 4px;
+}
+
+QFrame[role="dock_rail"][edge="left"], QToolBar[role="dock_rail"][edge="left"] {
+    border-right: 1px solid $border;
+}
+
+QFrame[role="dock_rail"][edge="right"], QToolBar[role="dock_rail"][edge="right"] {
+    border-left: 1px solid $border;
+}
+
+QFrame[role="dock_rail"][edge="bottom"], QToolBar[role="dock_rail"][edge="bottom"] {
+    border-top: 1px solid $border;
+}
+
+QFrame[role="overlay_reduced_footer"] {
+    background-color: $bg_header;
+    border-top: 1px solid $border;
+}
+
+QToolButton[role="dock_rail_btn"] {
+    background-color: $bg_surface;
+    color: $text_secondary;
+    border: 1px solid $border;
+    border-radius: 4px;
+    padding: 4px 6px;
+}
+
+QToolButton[role="dock_rail_btn"]:hover {
+    background-color: $bg_elevated;
+    border-color: $accent;
+    color: $text_primary;
+}
+
+QTabWidget::pane {
+    border: 1px solid $border;
+    border-top: none;
+}
+
+QTabBar::tab {
+    background-color: $bg_header;
+    color: $text_secondary;
+    border: 1px solid $border;
+    padding: 4px 10px;
+}
+
+QTabBar::tab:selected {
+    background-color: $bg_surface;
+    color: $text_primary;
+    border-bottom: 2px solid $accent;
+}
+
+QTabBar::tab:hover:!selected {
+    background-color: $bg_elevated;
+    color: $text_primary;
+}
+
+QHeaderView::section {
+    background-color: $bg_header;
+    color: $text_secondary;
+    border: 1px solid $border;
+    padding: 4px 6px;
+}
+
+QGroupBox {
+    border: 1px solid $border;
+    border-radius: 5px;
+    margin-top: 10px;
+    padding-top: 8px;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 8px;
+    padding: 0 4px;
+    color: $text_secondary;
+    font-weight: 600;
+}
+
+QWidget[role="overlay_resize_handle"] {
+    background-color: $border;
+}
+
+QWidget[role="overlay_resize_handle"]:hover,
+QWidget[role="overlay_resize_handle"][dragging="true"] {
+    background-color: $accent;
 }
 
 QMenu {
@@ -197,10 +343,11 @@ QCheckBox::indicator:checked {
 
 
 def compile_theme_qss(theme_tokens: ThemeTokens) -> str:
-    """Compile a 12-token ``ThemeTokens`` model into a complete Qt stylesheet."""
+    """Compile a 13-token ``ThemeTokens`` model into a complete Qt stylesheet."""
     return _QSS_TEMPLATE.substitute(
         bg_base=theme_tokens.bg_base,
         bg_surface=theme_tokens.bg_surface,
+        bg_header=theme_tokens.bg_header,
         bg_elevated=theme_tokens.bg_elevated,
         text_primary=theme_tokens.text_primary,
         text_secondary=theme_tokens.text_secondary,

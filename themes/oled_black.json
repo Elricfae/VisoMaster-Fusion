@@ -1,0 +1,20 @@
+{
+  "id": "oled_black",
+  "name": "OLED Black",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#000000",
+    "bg_surface": "#050505",
+    "bg_header": "#0c0c0c",
+    "bg_elevated": "#141414",
+    "text_primary": "#f1f1f1",
+    "text_secondary": "#a8a8a8",
+    "text_muted": "#5d5d5d",
+    "accent": "#3f95ab",
+    "danger": "#e05252",
+    "border": "#222222",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

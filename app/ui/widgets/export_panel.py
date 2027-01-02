@@ -28,12 +28,24 @@ class ExportPanel(QtWidgets.QWidget):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        """Build encoding profile form, progress bar, and SQLite Jobs list."""
-        root_layout = QtWidgets.QVBoxLayout(self)
+        """Build scrollable encoding profile form, progress bar, and SQLite Jobs list."""
+        outer_layout = QtWidgets.QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        scroll_area = QtWidgets.QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        content = QtWidgets.QWidget(scroll_area)
+
+        root_layout = QtWidgets.QVBoxLayout(content)
         root_layout.setContentsMargins(6, 6, 6, 6)
         root_layout.setSpacing(6)
 
         form = QtWidgets.QFormLayout()
+        form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
         path_row = QtWidgets.QHBoxLayout()
         self._output_path_edit = QtWidgets.QLineEdit(
             str(Path.home() / "visomaster_export.mp4")
@@ -164,7 +176,11 @@ class ExportPanel(QtWidgets.QWidget):
         root_layout.addWidget(self._jobs_actions_container)
 
         self._jobs_list = QtWidgets.QListWidget()
+        self._jobs_list.setMinimumHeight(90)
         root_layout.addWidget(self._jobs_list, stretch=1)
+
+        scroll_area.setWidget(content)
+        outer_layout.addWidget(scroll_area)
 
     def _sync_fps_mode_ui(self) -> None:
         fps_key = str(self._fps_combo.currentData() or "cfr:auto")

@@ -1,0 +1,20 @@
+{
+  "id": "classic_light",
+  "name": "Classic Light",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#eef4f6",
+    "bg_surface": "#f4f7f8",
+    "bg_header": "#dce7eb",
+    "bg_elevated": "#e6eef1",
+    "text_primary": "#273a44",
+    "text_secondary": "#3e5663",
+    "text_muted": "#7c929d",
+    "accent": "#3c99b8",
+    "danger": "#c93b3b",
+    "border": "#a8bac4",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

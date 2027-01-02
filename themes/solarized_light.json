@@ -1,0 +1,20 @@
+{
+  "id": "solarized_light",
+  "name": "Solarized Light",
+  "is_builtin": false,
+  "tokens": {
+    "bg_base": "#f7f1df",
+    "bg_surface": "#fdf6e3",
+    "bg_header": "#e6dfc9",
+    "bg_elevated": "#eee8d5",
+    "text_primary": "#4f636a",
+    "text_secondary": "#657b83",
+    "text_muted": "#93a1a1",
+    "accent": "#268bd2",
+    "danger": "#dc322f",
+    "border": "#b8bfa8",
+    "font_family": "Segoe UI",
+    "font_size_base": 10,
+    "font_mono": "Consolas"
+  }
+}

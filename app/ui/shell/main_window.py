@@ -8,11 +8,13 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app import APP_NAME, get_app_version
-from app.core.models import AppSettings, ThemeRecord
+from app.core.models import AppSettings, ThemeRecord, ThemeTokens
 from app.engine.backends import BackendRuntime
 from app.engine.module_registry import ModuleRegistry
 from app.engine.pipeline import PipelineExecutor
 from app.storage.app_repo import AppRepository
+from app.ui.shell.dock_chrome import DockReduceController
+from app.ui.shell.floating_windows import FloatingDockWindowManager
 from app.ui.shell.fullscreen_overlay import FullscreenOverlayController
 from app.ui.shell.playback_controller import PlaybackController
 from app.ui.shell.project_controller import ProjectController
@@ -85,6 +87,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.project_opened.connect(self._on_project_opened)
         self.settings_panel.settings_applied.connect(self.apply_app_settings)
         self._theme_manager.theme_changed.connect(self._on_theme_changed)
+        self._theme_manager.tokens_previewed.connect(self._apply_live_theme_tokens)
         self.timeline_panel.fit_height_requested.connect(self.fit_timeline_dock_height)
         self.timeline_panel.preview_visibility_changed.connect(
             self._schedule_fit_timeline_dock
@@ -96,6 +99,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_viewport_and_docks(self) -> None:
         """Create central viewport, detachable docks, and fullscreen overlay controller."""
         tokens = self._theme_manager.active_theme.tokens
+        self.setCorner(
+            QtCore.Qt.Corner.BottomLeftCorner,
+            QtCore.Qt.DockWidgetArea.BottomDockWidgetArea,
+        )
+        self.setCorner(
+            QtCore.Qt.Corner.BottomRightCorner,
+            QtCore.Qt.DockWidgetArea.BottomDockWidgetArea,
+        )
         self.viewport = PreviewViewport(self)
         self.setCentralWidget(self.viewport)
 
@@ -158,6 +169,25 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, self._timeline_dock
         )
 
+        dock_home_edges = {
+            self._media_dock: "left",
+            self._persons_dock: "left",
+            self._pipeline_dock: "right",
+            self._export_dock: "right",
+            self._settings_dock: "right",
+            self._timeline_dock: "bottom",
+        }
+        self._dock_reducer = DockReduceController(
+            main_window=self,
+            dock_home_edges=dock_home_edges,
+            theme_tokens=tokens,
+        )
+        self._floating_manager = FloatingDockWindowManager(
+            main_window=self,
+            docks=list(dock_home_edges.keys()),
+            on_floating_changed=self._dock_reducer.set_dock_floating_state,
+        )
+
         self.overlay_controller = FullscreenOverlayController(
             main_window=self,
             viewport_host=self.viewport,
@@ -166,7 +196,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 "right": [self._pipeline_dock, self._export_dock, self._settings_dock],
                 "bottom": [self._timeline_dock],
             },
+            theme_tokens=tokens,
+            app_repo=self._app_repo,
         )
+        self.overlay_controller.set_dock_reducer(self._dock_reducer)
         self.viewport.fullscreen_toggle_requested.connect(
             self.overlay_controller.toggle
         )
@@ -259,11 +292,15 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu.addAction("Theme Manager...", self._on_open_theme_editor)
 
         toolbar = self.addToolBar("Main")
+        self._main_toolbar = toolbar
         if toolbar is not None:
             toolbar.setObjectName("toolbar_main")
+            toolbar.setMovable(False)
+            toolbar.setFloatable(False)
             toolbar.addAction(self._split_action)
             toolbar.addAction(self._fullscreen_action)
             toolbar.addAction(self._fit_view_action)
+            self.overlay_controller.set_top_toolbar(toolbar)
         self.statusBar().showMessage("Ready")
 
     def _on_viewport_auto_fit_changed(self, enabled: bool) -> None:
@@ -310,6 +347,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {get_app_version()} — {project_name}")
         if ui_layout_b64:
             self.restoreState(base64.b64decode(ui_layout_b64))
+            self._dock_reducer.reconcile_after_restore_state()
+            self._floating_manager.promote_existing_floating_docks()
         else:
             self._schedule_fit_timeline_dock()
 
@@ -376,11 +415,16 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             self._schedule_fit_timeline_dock()
 
-    def _on_theme_changed(self, theme_record: ThemeRecord) -> None:
-        tokens = theme_record.tokens
+    def _apply_live_theme_tokens(self, tokens: ThemeTokens) -> None:
+        """Propagate active or live-previewed theme tokens to custom-painted UI."""
         self.media_panel.apply_theme_tokens(tokens)
         self.persons_panel.apply_theme_tokens(tokens)
         self.timeline_panel.apply_theme_tokens(tokens)
+        self._dock_reducer.apply_theme_tokens(tokens)
+        self.overlay_controller.apply_theme_tokens(tokens)
+
+    def _on_theme_changed(self, theme_record: ThemeRecord) -> None:
+        self._apply_live_theme_tokens(theme_record.tokens)
 
     def _save_ui_layout(self) -> None:
         repo = self.controller.project_repo
